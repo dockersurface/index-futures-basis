@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-10 18:20:40",
+  "updated_at": "2026-12-10 18:30:38",
   "input_month": 2612,
   "near_contracts": {
     "IH": "IH2612",
@@ -57,7 +57,7 @@
     }
   ],
   "market_review": {
-    "captured_at": "2026-12-10 18:20:40",
+    "captured_at": "2026-12-10 18:30:38",
     "trade_date": "2026-12-10",
     "core_indices": [
       {
@@ -139,7 +139,22 @@
         "ma20": 6025.48
       }
     ],
-    "market_turnover": null,
+    "market_turnover": {
+      "date": "2026-12-10",
+      "unit": "亿元",
+      "today": 16673.0,
+      "prev": 14237.0,
+      "diff_prev": 2436.0,
+      "pct_prev": 17.11,
+      "ma5": 16503.0,
+      "diff_ma5": 170.0,
+      "pct_ma5": 1.03,
+      "breakdown": {
+        "沪市": 8037.81,
+        "深市": 8634.95,
+        "北交": 0.0
+      }
+    },
     "sentiment": {
       "date": "2026-12-10",
       "up": 4362,
@@ -158,7 +173,7 @@
     "hk_snapshot": {
       "hsi_pct": -0.08,
       "hstech_pct": 0.74,
-      "southbound_net_inflow": -18.13,
+      "southbound_net_inflow": -76.36,
       "southbound_unit": "亿港元"
     }
   }
