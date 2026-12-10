@@ -366,12 +366,23 @@ def fetch_ths_turnover() -> dict[str, Any] | None:
         ("预测", "预估", "预计"),
     )
 
+    change_diff_yi = _find_amount(
+        ("turnover_change", "turnover_diff", "diff_turnover", "change_amount"),
+        ("较昨日", "增减", "变化额"),
+        ("率", "幅", "ratio", "rate"),
+    )
+
     change_pct: float | None = None
-    for k in ("turnover_change", "change_rate", "turnover_ratio", "diff_ratio"):
+    for k in ("predict_turnover_change_rate", "turnover_change_rate", "change_rate", "turnover_ratio", "diff_ratio"):
         if k in header_kv:
-            change_pct = _parse_float_any(header_kv[k][0])
-            if change_pct is not None:
+            parsed_pct = _parse_float_any(header_kv[k][0])
+            if parsed_pct is not None and abs(parsed_pct) < 1000:
+                change_pct = parsed_pct
                 break
+    if change_pct is None and prev_yi and prev_yi > 0:
+        base_yi = predicted_yi if (predicted_yi and predicted_yi > 0) else today_yi
+        if base_yi:
+            change_pct = (base_yi - prev_yi) / prev_yi * 100.0
 
     if today_yi is None or today_yi <= 0:
         logger.warning("同花顺成交额分时未解析到有效当日成交额，将回退到新浪/交易所方案")
@@ -385,6 +396,8 @@ def fetch_ths_turnover() -> dict[str, Any] | None:
         out["prev"] = round(prev_yi, 2)
     if predicted_yi is not None and predicted_yi > 0:
         out["predicted"] = round(predicted_yi, 2)
+    if change_diff_yi is not None:
+        out["change_diff"] = round(change_diff_yi, 2)
     if change_pct is not None:
         out["change_pct"] = round(change_pct, 2)
     upd = data.get("last_update_time") or data.get("update_time") or data.get("date")
@@ -392,10 +405,11 @@ def fetch_ths_turnover() -> dict[str, Any] | None:
         out["update_time"] = str(upd)
 
     logger.info(
-        "同花顺成交额获取成功：今日 %.0f 亿，昨日 %s 亿，预测全天 %s 亿",
+        "同花顺成交额获取成功：今日 %.0f 亿，昨日 %s 亿，预测全天 %s 亿（%s）",
         today_yi,
         f"{prev_yi:.0f}" if prev_yi is not None else "-",
         f"{predicted_yi:.0f}" if predicted_yi is not None else "-",
+        f"{change_pct:+.2f}%" if change_pct is not None else "-",
     )
     return out
 
@@ -1043,6 +1057,8 @@ def fetch_intraday_pulse(
             pulse["turnover_predicted"] = round(float(turnover["predicted"]), 0)
         if turnover.get("prev") is not None:
             pulse["turnover_prev"] = round(float(turnover["prev"]), 0)
+        if turnover.get("change_diff") is not None:
+            pulse["turnover_diff"] = round(float(turnover["change_diff"]), 0)
         if turnover.get("change_pct") is not None:
             pulse["turnover_change_pct"] = turnover["change_pct"]
     if up_down:
