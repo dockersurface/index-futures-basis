@@ -29,6 +29,8 @@
 
 | 数据类型 | GitHub Pages 接口（推荐，支持 CORS） | GitHub Raw 直链 |
 | --- | --- | --- |
+| **极简近 5 日 15:00 JSON（< 1 KB，防截断）** | `https://dockersurface.github.io/index-futures-basis/data/latest.json` | `https://raw.githubusercontent.com/dockersurface/index-futures-basis/main/docs/data/latest.json` |
+| **极简纯文本摘要（< 1 KB，适合 AI / 定时读取）** | `https://dockersurface.github.io/index-futures-basis/data/summary.txt` | `https://raw.githubusercontent.com/dockersurface/index-futures-basis/main/docs/data/summary.txt` |
 | **完整绘图原始 JSON**（两日 1 分钟 + 近 5 日 15:00） | `https://dockersurface.github.io/index-futures-basis/data/basis.json` | `https://raw.githubusercontent.com/dockersurface/index-futures-basis/main/docs/data/basis.json` |
 | **两日 1 分钟原始对齐 CSV** | `https://dockersurface.github.io/index-futures-basis/data/basis_latest.csv` | `https://raw.githubusercontent.com/dockersurface/index-futures-basis/main/docs/data/basis_latest.csv` |
 | **近 5 日 15:00 收盘期差 CSV** | `https://dockersurface.github.io/index-futures-basis/data/basis_daily_1500.csv` | `https://raw.githubusercontent.com/dockersurface/index-futures-basis/main/docs/data/basis_daily_1500.csv` |

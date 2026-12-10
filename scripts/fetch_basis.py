@@ -631,6 +631,91 @@ def build_payload(
     return payload, csv_df, daily_csv_df
 
 
+def build_compact_outputs(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """根据完整 payload 生成 <1 KB 的极简 latest.json 与 summary.txt，防止网页读取工具截断。"""
+    groups = payload.get("groups", [])
+    order = ("IH", "IF", "IC", "IM")
+    group_by_prefix = {g["prefix"]: g for g in groups}
+
+    near_contracts: dict[str, str] = {}
+    latest_spot: dict[str, float | None] = {}
+    latest_basis: dict[str, float | None] = {}
+    all_dates: set[str] = set()
+    daily_near_map: dict[str, dict[str, float]] = {}
+
+    for prefix in order:
+        g = group_by_prefix.get(prefix)
+        if not g:
+            continue
+        contracts = g.get("contracts") or []
+        near_c = contracts[0] if contracts else ""
+        if near_c:
+            near_contracts[prefix] = near_c
+            latest_basis[prefix] = g.get("series", {}).get(near_c, {}).get("latest_basis")
+        latest_spot[prefix] = g.get("latest_spot")
+
+        d1500 = g.get("daily_1500") or {}
+        entries = d1500.get("contracts", {}).get(near_c, [])
+        by_date = {item["date"]: item["basis"] for item in entries if "date" in item and "basis" in item}
+        daily_near_map[prefix] = by_date
+        all_dates.update(by_date.keys())
+
+    # 按日期倒序（最新交易日在最前），与外部定时任务读取习惯一致
+    sorted_dates_desc = sorted(all_dates, reverse=True)[:DAILY_COMPARE_DAYS]
+    close_1500_basis_5d: list[dict[str, Any]] = []
+    for d in sorted_dates_desc:
+        row: dict[str, Any] = {"date": d}
+        for prefix in order:
+            if d in daily_near_map.get(prefix, {}):
+                row[prefix] = daily_near_map[prefix][d]
+        close_1500_basis_5d.append(row)
+
+    latest_json: dict[str, Any] = {
+        "updated_at": payload.get("updated_at"),
+        "input_month": payload.get("input_month"),
+        "near_contracts": near_contracts,
+        "latest_spot": latest_spot,
+        "latest_basis": latest_basis,
+        "close_1500_basis_5d": close_1500_basis_5d,
+    }
+
+    def fmt_val(v: float | None) -> str:
+        return f"{v:+.2f}" if isinstance(v, (int, float)) else "-"
+
+    lines = [
+        f"updated_at: {payload.get('updated_at')} ({payload.get('timezone', 'Asia/Shanghai')})",
+        "near_contracts: " + " ".join(f"{k}={v}" for k, v in near_contracts.items()),
+        "",
+        "[近5日 15:00 收盘期差（当月，期货-现货）]",
+        "日期          IH       IF       IC       IM",
+    ]
+    for row in close_1500_basis_5d:
+        lines.append(
+            f"{row['date']}  "
+            f"{fmt_val(row.get('IH')):>7}  "
+            f"{fmt_val(row.get('IF')):>7}  "
+            f"{fmt_val(row.get('IC')):>7}  "
+            f"{fmt_val(row.get('IM')):>7}"
+        )
+
+    lines.append("")
+    lines.append("[最新各期限期差（当月 / 次月 / 季月）]")
+    for prefix in order:
+        g = group_by_prefix.get(prefix)
+        if not g:
+            continue
+        sp = g.get("latest_spot")
+        sp_str = f"{sp:.2f}" if isinstance(sp, (int, float)) else "-"
+        parts = []
+        for c in g.get("contracts", []):
+            b = g.get("series", {}).get(c, {}).get("latest_basis")
+            parts.append(f"{c}:{fmt_val(b)}")
+        lines.append(f"{prefix}({g['name']} 现货{sp_str}): " + " | ".join(parts))
+
+    summary_txt = "\n".join(lines) + "\n"
+    return latest_json, summary_txt
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="抓取股指期货期差数据并生成 JSON/CSV")
     parser.add_argument(
@@ -689,10 +774,14 @@ def main() -> int:
         logger.error("数据采集失败：%s", exc)
         return 1
 
+    latest_json_obj, summary_txt = build_compact_outputs(payload)
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
     json_path = args.output_dir / "basis.json"
     csv_path = args.output_dir / "basis_latest.csv"
     daily_csv_path = args.output_dir / "basis_daily_1500.csv"
+    latest_json_path = args.output_dir / "latest.json"
+    summary_txt_path = args.output_dir / "summary.txt"
 
     # 原子写入，避免异常中断留下半截文件
     tmp_json = json_path.with_suffix(".json.tmp")
@@ -710,14 +799,29 @@ def main() -> int:
     daily_csv_df.to_csv(tmp_daily_csv, index=False, encoding="utf-8-sig")
     tmp_daily_csv.replace(daily_csv_path)
 
+    tmp_latest = latest_json_path.with_suffix(".json.tmp")
+    tmp_latest.write_text(
+        json.dumps(latest_json_obj, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    tmp_latest.replace(latest_json_path)
+
+    tmp_summary = summary_txt_path.with_suffix(".txt.tmp")
+    tmp_summary.write_text(summary_txt, encoding="utf-8")
+    tmp_summary.replace(summary_txt_path)
+
     logger.info(
-        "已写入 %s (%.1f KB)、%s (%d 行) 和 %s (%d 行)",
+        "已写入 %s (%.1f KB)、%s (%d 行)、%s (%d 行)、%s (%d B) 和 %s (%d B)",
         json_path,
         json_path.stat().st_size / 1024,
         csv_path,
         len(csv_df),
         daily_csv_path,
         len(daily_csv_df),
+        latest_json_path,
+        latest_json_path.stat().st_size,
+        summary_txt_path,
+        summary_txt_path.stat().st_size,
     )
     return 0
 
