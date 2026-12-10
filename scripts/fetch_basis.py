@@ -18,6 +18,7 @@ import calendar
 import datetime as dt
 import json
 import logging
+import random
 import sys
 import time
 from pathlib import Path
@@ -117,8 +118,20 @@ def get_last_two_dates(timestamps: list[pd.DatetimeIndex]) -> list[dt.date]:
     return sorted_dates[-2:] if len(sorted_dates) >= 2 else sorted_dates
 
 
+DEFAULT_MIN_DELAY = 1.2
+DEFAULT_MAX_DELAY = 2.5
+
+
+def polite_sleep(min_delay: float = DEFAULT_MIN_DELAY, max_delay: float = DEFAULT_MAX_DELAY) -> None:
+    """在请求之间进行随机化休眠，降低连续请求触发风控的概率。"""
+    low = max(0.0, min_delay)
+    high = max(low, max_delay)
+    if high > 0:
+        time.sleep(random.uniform(low, high))
+
+
 def retry_call(fn, desc: str, retries: int = 3, base_delay: float = 2.0):
-    """带指数退避的请求重试。"""
+    """带随机抖动的指数退避重试。"""
     last_exc: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
@@ -126,7 +139,7 @@ def retry_call(fn, desc: str, retries: int = 3, base_delay: float = 2.0):
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             if attempt < retries:
-                delay = base_delay * attempt
+                delay = base_delay * attempt + random.uniform(0.5, 1.5)
                 logger.warning("%s 失败（第 %d/%d 次）：%s，%.1fs 后重试", desc, attempt, retries, exc, delay)
                 time.sleep(delay)
             else:
@@ -215,20 +228,32 @@ def fetch_spot_minute(spot_code: str, last_two_dates: list[dt.date]) -> pd.Serie
     return None
 
 
-def build_payload(input_month: int, now_cn: dt.datetime) -> tuple[dict[str, Any], pd.DataFrame]:
+def build_payload(
+    input_month: int,
+    now_cn: dt.datetime,
+    min_delay: float = DEFAULT_MIN_DELAY,
+    max_delay: float = DEFAULT_MAX_DELAY,
+) -> tuple[dict[str, Any], pd.DataFrame]:
     """执行完整抓取流程，返回 JSON payload 与扁平 CSV DataFrame。"""
     futures_dict = update_futures_contracts(input_month)
-    logger.info("基准月份=%d，目标合约：%s", input_month, futures_dict)
+    logger.info(
+        "基准月份=%d，请求随机间隔=%.1f~%.1fs，目标合约：%s",
+        input_month,
+        min_delay,
+        max_delay,
+        futures_dict,
+    )
 
     # 1. 一次性拉取全部期货合约（避免原脚本重复拉取两遍）
     raw_futures: dict[str, pd.Series] = {}
-    for contracts in futures_dict.values():
-        for contract in contracts:
-            s = fetch_futures_minute(contract)
-            if s is not None and not s.empty:
-                raw_futures[contract] = s
-                logger.info("期货 %s 获取成功：%d 条（%s ~ %s）", contract, len(s), s.index[0], s.index[-1])
-            time.sleep(0.3)
+    all_contracts = [c for contracts in futures_dict.values() for c in contracts]
+    for i, contract in enumerate(all_contracts):
+        s = fetch_futures_minute(contract)
+        if s is not None and not s.empty:
+            raw_futures[contract] = s
+            logger.info("期货 %s 获取成功：%d 条（%s ~ %s）", contract, len(s), s.index[0], s.index[-1])
+        if i < len(all_contracts) - 1:
+            polite_sleep(min_delay, max_delay)
 
     if not raw_futures:
         raise RuntimeError("未能获取到任何期货合约数据，终止更新以保护已有数据。")
@@ -248,14 +273,17 @@ def build_payload(input_month: int, now_cn: dt.datetime) -> tuple[dict[str, Any]
         if not sub.empty:
             filtered_futures[contract] = sub
 
-    # 3. 拉取现货 1 分钟数据
+    # 3. 拉取现货 1 分钟数据（在期货与现货阶段之间先做一次随机间隔）
+    polite_sleep(min_delay, max_delay)
     spot_data: dict[str, pd.Series] = {}
-    for spot_code in futures_dict:
+    spot_codes = list(futures_dict.keys())
+    for i, spot_code in enumerate(spot_codes):
         s = fetch_spot_minute(spot_code, last_two_dates)
         if s is not None and not s.empty:
             spot_data[spot_code] = s
             logger.info("现货 %s (%s) 获取成功：%d 条", spot_code, INDEX_NAME_MAP[spot_code], len(s))
-        time.sleep(0.3)
+        if i < len(spot_codes) - 1:
+            polite_sleep(min_delay, max_delay)
 
     if not spot_data:
         raise RuntimeError("未能获取到任何现货指数数据，终止更新以保护已有数据。")
@@ -384,6 +412,18 @@ def parse_args() -> argparse.Namespace:
         default=Path(__file__).resolve().parent.parent / "docs" / "data",
         help="输出目录（默认 docs/data）",
     )
+    parser.add_argument(
+        "--min-delay",
+        type=float,
+        default=DEFAULT_MIN_DELAY,
+        help=f"每次接口请求之间的最小随机间隔秒数（默认 {DEFAULT_MIN_DELAY}）",
+    )
+    parser.add_argument(
+        "--max-delay",
+        type=float,
+        default=DEFAULT_MAX_DELAY,
+        help=f"每次接口请求之间的最大随机间隔秒数（默认 {DEFAULT_MAX_DELAY}）",
+    )
     return parser.parse_args()
 
 
@@ -401,7 +441,12 @@ def main() -> int:
         input_month = resolve_input_month(now_cn, auto_roll=not args.no_auto_roll)
 
     try:
-        payload, csv_df = build_payload(input_month=input_month, now_cn=now_cn)
+        payload, csv_df = build_payload(
+            input_month=input_month,
+            now_cn=now_cn,
+            min_delay=args.min_delay,
+            max_delay=args.max_delay,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.error("数据采集失败：%s", exc)
         return 1
