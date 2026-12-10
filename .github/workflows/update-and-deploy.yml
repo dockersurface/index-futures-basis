@@ -1,0 +1,117 @@
+name: Fetch Basis Data & Deploy Pages
+
+on:
+  schedule:
+    # 北京时间 (UTC+8) 交易日盘中每 15 分钟更新 + 收盘后兜底更新
+    # 上午 09:30, 09:45 CST -> 01:30, 01:45 UTC
+    - cron: '30,45 1 * * 1-5'
+    # 上午 10:00, 10:15, 10:30, 10:45 CST -> 02:00-02:45 UTC
+    - cron: '*/15 2 * * 1-5'
+    # 上午 11:00, 11:15, 11:30 CST -> 03:00-03:30 UTC
+    - cron: '0,15,30 3 * * 1-5'
+    # 下午 13:00-14:45 CST -> 05:00-06:45 UTC
+    - cron: '*/15 5-6 * * 1-5'
+    # 下午 15:00, 15:15 及收盘后 15:35 CST -> 07:00, 07:15, 07:35 UTC
+    - cron: '0,15,35 7 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      month:
+        description: '可选：手动指定基准年月 YYMM（如 2612，留空则按北京时间自动推算）'
+        required: false
+        default: ''
+      skip_fetch:
+        description: '仅重新部署 GitHub Pages（跳过本次数据抓取）'
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+    paths:
+      - 'docs/**'
+      - 'scripts/fetch_basis.py'
+      - '.github/workflows/update-and-deploy.yml'
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: basis-pages-pipeline
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    name: Fetch Index Futures Basis
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.skip_fetch != true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Fetch basis data via akshare
+        env:
+          MANUAL_MONTH: ${{ inputs.month || '' }}
+        run: |
+          if [ -n "$MANUAL_MONTH" ]; then
+            python scripts/fetch_basis.py --month "$MANUAL_MONTH"
+          else
+            python scripts/fetch_basis.py
+          fi
+
+      - name: Commit and push updated data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/data/basis.json docs/data/basis_latest.csv
+          if git diff --cached --quiet; then
+            echo "No data changes detected."
+          else
+            TIMESTAMP=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M CST')
+            git commit -m "chore(data): update index futures basis ($TIMESTAMP)"
+            git push
+          fi
+
+  deploy:
+    name: Deploy GitHub Pages
+    needs: [fetch]
+    if: >-
+      always() &&
+      (needs.fetch.result == 'success' || needs.fetch.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout latest main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload docs artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

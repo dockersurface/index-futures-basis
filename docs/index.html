@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>股指期货期差监控 · IH / IF / IC / IM</title>
+  <meta name="description" content="A 股四大股指期货（上证50 IH、沪深300 IF、中证500 IC、中证1000 IM）当月/次月/季月合约分钟级升贴水期差监控面板，GitHub Actions 定时自动采集更新。" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="page-shell">
+    <header class="topbar">
+      <div class="topbar-title-group">
+        <h1>股指期货期差监控</h1>
+        <p class="subtitle" id="meta-summary">正在加载最新期差数据…</p>
+      </div>
+      <div class="topbar-actions">
+        <a id="btn-download-csv" class="btn btn-ghost" href="data/basis_latest.csv" download="index_futures_basis.csv" title="下载 1 分钟原始对齐数据 CSV">
+          导出 CSV
+        </a>
+        <button id="btn-layout" class="btn btn-ghost" type="button" title="切换单列/双列图表排版">
+          单列视图
+        </button>
+        <button id="btn-theme" class="btn btn-ghost" type="button" title="切换浅色/深色主题">
+          深色模式
+        </button>
+        <button id="btn-refresh" class="btn btn-primary" type="button" title="重新拉取最新 JSON 数据">
+          刷新数据
+        </button>
+      </div>
+    </header>
+
+    <div id="sample-banner" class="notice-banner hidden" role="status">
+      <strong>当前为初始示例数据：</strong>
+      仓库尚未执行首次真实行情采集。请在 GitHub 仓库的 <code>Actions → Fetch Basis Data &amp; Deploy Pages</code> 点击 <code>Run workflow</code> 手动运行一次，或等待下一个交易日定时任务自动覆盖。
+    </div>
+
+    <div id="error-banner" class="error-banner hidden" role="alert"></div>
+
+    <section class="overview-strip" id="overview-strip" aria-label="四大指数期差概览">
+      <!-- 由 app.js 动态渲染 4 个指数概览卡 -->
+    </section>
+
+    <section class="controls-bar" aria-label="图表计算与筛选参数">
+      <div class="control-group">
+        <span class="control-label">滚动平滑</span>
+        <div class="segmented" id="ctrl-rolling" role="group" aria-label="滚动平滑窗口">
+          <button type="button" data-value="1">原始</button>
+          <button type="button" data-value="3" class="active">3 分钟</button>
+          <button type="button" data-value="5">5 分钟</button>
+          <button type="button" data-value="10">10 分钟</button>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <span class="control-label">抽样频率</span>
+        <div class="segmented" id="ctrl-resample" role="group" aria-label="抽样频率">
+          <button type="button" data-value="1">1 分钟</button>
+          <button type="button" data-value="5" class="active">5 分钟</button>
+          <button type="button" data-value="15">15 分钟</button>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <span class="control-label">交易日</span>
+        <div class="segmented" id="ctrl-scope" role="group" aria-label="交易日范围">
+          <button type="button" data-value="all" class="active">最近两天</button>
+          <button type="button" data-value="latest">仅最新日</button>
+        </div>
+      </div>
+
+      <div class="control-group control-toggles">
+        <label class="checkbox-label">
+          <input type="checkbox" id="ctrl-zero-line" checked />
+          <span>0 轴（升贴水分界）</span>
+        </label>
+        <button id="btn-reset-zoom" class="btn btn-subtle" type="button">重置缩放</button>
+      </div>
+    </section>
+
+    <main class="charts-grid" id="charts-grid">
+      <!-- 由 app.js 动态渲染 4 个期差折线图面板 -->
+    </main>
+
+    <footer class="page-footer">
+      <p>
+        期差定义：<code>期货价格 − 现货指数</code>（<span class="val-pos">正值 = 升水</span>，<span class="val-neg">负值 = 贴水</span>）。
+        横轴采用连续交易时段序号（自动剔除午间休市与隔夜空档），支持滚轮缩放与拖拽平移。
+      </p>
+      <p id="footer-meta" class="mono"></p>
+    </footer>
+  </div>
+</body>
+</html>
