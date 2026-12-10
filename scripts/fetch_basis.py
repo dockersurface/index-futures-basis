@@ -191,36 +191,50 @@ def fetch_futures_minute(contract: str) -> pd.Series | None:
     return series
 
 
+_EM_PUSH2_BLOCKED = False
+
+
+def _mark_push2_if_blocked(exc: Exception) -> None:
+    global _EM_PUSH2_BLOCKED
+    msg = str(exc)
+    if any(k in msg for k in ("push2", "限流", "RemoteDisconnected", "Connection aborted", "ConnectionResetError")):
+        if not _EM_PUSH2_BLOCKED:
+            logger.warning("检测到东财 push2 限流/断连，本次运行启用熔断，后续现货直接走新浪接口")
+        _EM_PUSH2_BLOCKED = True
+
+
 def fetch_spot_minute(spot_code: str, last_two_dates: list[dt.date]) -> pd.Series | None:
-    """获取现货指数 1 分钟收盘价（优先东财 index_zh_hist_min_em，失败自动回退新浪 stock_zh_a_hist_min_sina）。"""
+    """获取现货指数 1 分钟收盘价（优先东财 index_zh_hist_min_em，限流立即熔断回退新浪 stock_zh_a_hist_min_sina）。"""
     start_dt = last_two_dates[0].strftime("%Y-%m-%d 00:00:00")
     end_dt = last_two_dates[-1].strftime("%Y-%m-%d 23:59:59")
 
-    # 1. 主接口：东方财富（1.20.45+ 更名为 index_zh_hist_min_em）
-    try:
-        em_fn = resolve_ak_func("index_zh_hist_min_em", "index_zh_a_hist_min_em")
-        df_spot = retry_call(
-            lambda: em_fn(
-                symbol=spot_code, period="1", start_date=start_dt, end_date=end_dt
-            ),
-            desc=f"现货(东财) {spot_code}",
-            retries=3,
-            base_delay=2.0,
-        )
-        if df_spot is not None and not df_spot.empty:
-            ts_col = next((c for c in ("时间", "datetime", "day") if c in df_spot.columns), None)
-            close_col = next((c for c in ("收盘", "close") if c in df_spot.columns), None)
-            if ts_col and close_col:
-                series = pd.Series(
-                    pd.to_numeric(df_spot[close_col], errors="coerce").values,
-                    index=pd.to_datetime(df_spot[ts_col]),
-                    name=spot_code,
-                ).dropna()
-                series = series[~series.index.duplicated(keep="last")].sort_index()
-                if not series.empty:
-                    return series
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("现货(东财) %s 获取失败，尝试新浪回退接口：%s", spot_code, exc)
+    # 1. 主接口：东方财富（1.20.45+ 更名为 index_zh_hist_min_em；单次失败若触发 push2 限流立即熔断）
+    if not _EM_PUSH2_BLOCKED:
+        try:
+            em_fn = resolve_ak_func("index_zh_hist_min_em", "index_zh_a_hist_min_em")
+            df_spot = retry_call(
+                lambda: em_fn(
+                    symbol=spot_code, period="1", start_date=start_dt, end_date=end_dt
+                ),
+                desc=f"现货(东财) {spot_code}",
+                retries=1,
+                base_delay=2.0,
+            )
+            if df_spot is not None and not df_spot.empty:
+                ts_col = next((c for c in ("时间", "datetime", "day") if c in df_spot.columns), None)
+                close_col = next((c for c in ("收盘", "close") if c in df_spot.columns), None)
+                if ts_col and close_col:
+                    series = pd.Series(
+                        pd.to_numeric(df_spot[close_col], errors="coerce").values,
+                        index=pd.to_datetime(df_spot[ts_col]),
+                        name=spot_code,
+                    ).dropna()
+                    series = series[~series.index.duplicated(keep="last")].sort_index()
+                    if not series.empty:
+                        return series
+        except Exception as exc:  # noqa: BLE001
+            _mark_push2_if_blocked(exc)
+            logger.warning("现货(东财) %s 获取失败，切换新浪回退接口：%s", spot_code, exc)
 
     # 2. 回退接口：新浪分钟数据（1.20.45+ 更名为 stock_zh_a_hist_min_sina）
     sina_symbol = SINA_SPOT_SYMBOL_MAP.get(spot_code)
@@ -305,36 +319,38 @@ def fetch_futures_daily_close(contract: str) -> dict[dt.date, float]:
 
 
 def fetch_spot_daily_close(spot_code: str, now_cn: dt.datetime) -> dict[dt.date, float]:
-    """拉取现货指数近 25 个自然日的日线收盘价（15:00 收盘），优先东财、回退新浪。"""
+    """拉取现货指数近 25 个自然日的日线收盘价（15:00 收盘），优先东财、限流立即熔断回退新浪。"""
     start_ymd = (now_cn.date() - dt.timedelta(days=25)).strftime("%Y%m%d")
     end_ymd = now_cn.date().strftime("%Y%m%d")
 
     # 1. 主接口：东方财富日线（1.20.45+ 更名为 index_zh_hist_em）
-    try:
-        em_fn = resolve_ak_func("index_zh_hist_em", "index_zh_a_hist")
-        df = retry_call(
-            lambda: em_fn(
-                symbol=spot_code, period="daily", start_date=start_ymd, end_date=end_ymd
-            ),
-            desc=f"现货日线(东财) {spot_code}",
-            retries=2,
-            base_delay=2.0,
-        )
-        if df is not None and not df.empty:
-            date_col = next((c for c in ("日期", "date") if c in df.columns), None)
-            close_col = next((c for c in ("收盘", "close") if c in df.columns), None)
-            if date_col and close_col:
-                dates = pd.to_datetime(df[date_col], errors="coerce")
-                closes = pd.to_numeric(df[close_col], errors="coerce")
-                result = {
-                    d.date(): round(float(c), 2)
-                    for d, c in zip(dates, closes)
-                    if pd.notna(d) and pd.notna(c)
-                }
-                if result:
-                    return result
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("现货日线(东财) %s 获取失败，尝试新浪日线回退：%s", spot_code, exc)
+    if not _EM_PUSH2_BLOCKED:
+        try:
+            em_fn = resolve_ak_func("index_zh_hist_em", "index_zh_a_hist")
+            df = retry_call(
+                lambda: em_fn(
+                    symbol=spot_code, period="daily", start_date=start_ymd, end_date=end_ymd
+                ),
+                desc=f"现货日线(东财) {spot_code}",
+                retries=1,
+                base_delay=2.0,
+            )
+            if df is not None and not df.empty:
+                date_col = next((c for c in ("日期", "date") if c in df.columns), None)
+                close_col = next((c for c in ("收盘", "close") if c in df.columns), None)
+                if date_col and close_col:
+                    dates = pd.to_datetime(df[date_col], errors="coerce")
+                    closes = pd.to_numeric(df[close_col], errors="coerce")
+                    result = {
+                        d.date(): round(float(c), 2)
+                        for d, c in zip(dates, closes)
+                        if pd.notna(d) and pd.notna(c)
+                    }
+                    if result:
+                        return result
+        except Exception as exc:  # noqa: BLE001
+            _mark_push2_if_blocked(exc)
+            logger.warning("现货日线(东财) %s 获取失败，切换新浪日线回退：%s", spot_code, exc)
 
     # 2. 回退接口：新浪指数日线（1.20.45+ 更名为 index_zh_daily_sina）
     sina_symbol = SINA_SPOT_SYMBOL_MAP.get(spot_code)
@@ -895,12 +911,15 @@ def main() -> int:
     )
     if should_fetch_review:
         try:
-            from fetch_market_review import fetch_market_review
+            import fetch_market_review as fmr
 
-            market_review = fetch_market_review(
+            if _EM_PUSH2_BLOCKED:
+                fmr._EM_PUSH2_BLOCKED = True
+            market_review = fmr.fetch_market_review(
                 now_cn=now_cn,
                 min_delay=args.min_delay,
                 max_delay=args.max_delay,
+                output_dir=args.output_dir,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("收盘复盘模块采集异常，回退沿用历史缓存：%s", exc)

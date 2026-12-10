@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """收盘复盘数据采集模块（核心指数 K 线/均线、沪深京三市成交额、涨跌比与短线情绪、港股与南向 15:00 快照）。
 
-所有子模块均独立容错，任意接口偶发限流/超时仅返回 None，不影响主流程的期差数据更新。
+特性：
+- 东财 push2 限流熔断：一旦检测到 push2 断连/限流，立刻跳过后续 push2 重试并直切新浪/交易所官方接口，大幅缩短耗时。
+- 所有子模块均独立容错，任意接口偶发限流/超时仅返回 None，不影响主流程的期差数据更新。
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import random
 import time
+from pathlib import Path
 from typing import Any
 
 import akshare as ak
 import pandas as pd
 
 logger = logging.getLogger("fetch_market_review")
+
+# 单次运行内的东财 push2 熔断标记（避免对已被临时限流的 IP 反复重试耗尽时间）
+_EM_PUSH2_BLOCKED = False
 
 CORE_INDICES: list[tuple[str, str, str]] = [
     # (显示名称, 东财6位代码, 新浪带前缀代码)
@@ -27,12 +34,25 @@ CORE_INDICES: list[tuple[str, str, str]] = [
     ("中证1000", "000852", "sh000852"),
 ]
 
-# 全市场成交额组成：上证综指(沪市) + 深证综指(深市全A+B) + 北证50(北交所)
-TURNOVER_INDICES: list[tuple[str, str]] = [
-    ("沪市", "000001"),
-    ("深市", "399106"),
-    ("北交", "899050"),
+# 全市场成交额组成：上证综指(沪市) + 深证综指(深市全市场) + 北证50(北交所)
+TURNOVER_INDICES: list[tuple[str, str, str]] = [
+    ("沪市", "000001", "sh000001"),
+    ("深市", "399106", "sz399106"),
+    ("北交", "899050", "bj899050"),
 ]
+
+
+def is_push2_blocked() -> bool:
+    return _EM_PUSH2_BLOCKED
+
+
+def mark_push2_blocked(exc: Exception) -> None:
+    global _EM_PUSH2_BLOCKED
+    msg = str(exc)
+    if any(k in msg for k in ("push2", "限流", "RemoteDisconnected", "Connection aborted", "ConnectionResetError")):
+        if not _EM_PUSH2_BLOCKED:
+            logger.warning("检测到东方财富 push2 限流/断连，本次运行启用熔断，后续指数行情直切新浪/官方接口")
+        _EM_PUSH2_BLOCKED = True
 
 
 def _resolve_ak(*names: str):
@@ -80,17 +100,28 @@ def _retry(fn, desc: str, retries: int = 2, base_delay: float = 2.0):
     raise last_exc
 
 
+def _parse_float_any(val: Any) -> float | None:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+    s = str(val).strip().replace("%", "").replace(",", "")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
 def _fetch_index_daily_df(em_code: str, sina_code: str, now_cn: dt.datetime) -> pd.DataFrame | None:
-    """获取单个指数近 65 个自然日日线（含 OHLC、成交额、涨跌幅）。"""
+    """获取单个指数近 65 个自然日日线（含 OHLC、涨跌幅；东财可用时含成交额，熔断后直切新浪）。"""
     start_ymd = (now_cn.date() - dt.timedelta(days=65)).strftime("%Y%m%d")
     end_ymd = now_cn.date().strftime("%Y%m%d")
 
     em_fn = _resolve_ak("index_zh_hist_em", "index_zh_a_hist")
-    if em_fn is not None:
+    if em_fn is not None and not _EM_PUSH2_BLOCKED:
         try:
             df = _retry(
                 lambda: em_fn(symbol=em_code, period="daily", start_date=start_ymd, end_date=end_ymd),
                 desc=f"指数日线(东财) {em_code}",
+                retries=1,
             )
             if df is not None and not df.empty:
                 out = pd.DataFrame()
@@ -109,7 +140,7 @@ def _fetch_index_daily_df(em_code: str, sina_code: str, now_cn: dt.datetime) -> 
                         out["pct_chg"] = out["close"].pct_change() * 100.0
                     return out.reset_index(drop=True)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("东财指数日线 %s 失败，尝试新浪回退：%s", em_code, exc)
+            mark_push2_blocked(exc)
 
     sina_fn = _resolve_ak("index_zh_daily_sina", "stock_zh_index_daily")
     if sina_fn is not None and sina_code:
@@ -133,14 +164,124 @@ def _fetch_index_daily_df(em_code: str, sina_code: str, now_cn: dt.datetime) -> 
     return None
 
 
+def _fetch_sse_day_turnover_yi(date_ymd: str) -> float | None:
+    """从上交所官方日成交概况提取沪市股票总成交额（亿元）。"""
+    fn = _resolve_ak("stock_deal_daily_sse", "stock_sse_deal_daily")
+    if fn is None:
+        return None
+    try:
+        df = _retry(lambda: fn(date=date_ymd), desc=f"上交所日成交 {date_ymd}", retries=1)
+        if df is None or df.empty:
+            return None
+        key_col = df.columns[0]
+        row_mask = df[key_col].astype(str).str.contains("成交金额", na=False)
+        matched = df[row_mask]
+        if matched.empty:
+            return None
+        row = matched.iloc[0]
+        # 优先取“股票”汇总列（含主板A+B+科创板）
+        for col in ("股票", "主板A", "合计"):
+            if col in df.columns:
+                val = _parse_float_any(row[col])
+                if val is not None and val > 100:
+                    if col == "主板A" and "科创板" in df.columns:
+                        kcb = _parse_float_any(row["科创板"]) or 0.0
+                        return round(val + kcb, 2)
+                    return round(val, 2)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("上交所日成交 %s 获取失败：%s", date_ymd, exc)
+    return None
+
+
+def _fetch_szse_day_turnover_yi(date_ymd: str) -> float | None:
+    """从深交所官方日市场概况提取深市股票总成交额（亿元）。"""
+    fn = _resolve_ak("stock_summary_szse", "stock_szse_summary")
+    if fn is None:
+        return None
+    try:
+        df = _retry(lambda: fn(date=date_ymd), desc=f"深交所日概况 {date_ymd}", retries=1)
+        if df is None or df.empty:
+            return None
+        cat_col = next((c for c in ("证券类别", "类别") if c in df.columns), df.columns[0])
+        amt_col = next((c for c in ("成交金额", "总成交金额") if c in df.columns), None)
+        if not amt_col:
+            return None
+        # 深交所“股票”行即为全深市股票总成交额（单位：元 -> 除以 1e8 得亿元）
+        stock_row = df[df[cat_col].astype(str).str.strip() == "股票"]
+        if not stock_row.empty:
+            val = _parse_float_any(stock_row.iloc[0][amt_col])
+            if val is not None and val > 0:
+                return round(val / 1e8 if val > 1e6 else val, 2)
+        # 兜底：主板A股 + 创业板
+        sub = df[df[cat_col].astype(str).str.contains("主板A股|创业板", na=False)]
+        if not sub.empty:
+            vals = [_parse_float_any(v) for v in sub[amt_col]]
+            total = sum(v for v in vals if v is not None)
+            if total > 0:
+                return round(total / 1e8 if total > 1e6 else total, 2)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("深交所日概况 %s 获取失败：%s", date_ymd, exc)
+    return None
+
+
+def _fetch_sina_today_turnover_yi() -> dict[str, float]:
+    """从新浪实时指数行情一次性获取当日沪市/深市/北交成交额（亿元）。"""
+    fn = _resolve_ak("index_zh_spot_sina", "stock_zh_index_spot_sina")
+    if fn is None:
+        return {}
+    try:
+        df = _retry(lambda: fn(), desc="新浪指数实时行情(成交额)", retries=2)
+        if df is None or df.empty:
+            return {}
+        code_col = next((c for c in ("代码", "symbol") if c in df.columns), None)
+        amt_col = next((c for c in ("成交额", "amount") if c in df.columns), None)
+        if not code_col or not amt_col:
+            return {}
+        out: dict[str, float] = {}
+        codes_lower = df[code_col].astype(str).str.lower().str.strip()
+        for label, _, sina_code in TURNOVER_INDICES:
+            matched = df[codes_lower == sina_code.lower()]
+            if not matched.empty:
+                val = _parse_float_any(matched.iloc[0][amt_col])
+                if val is not None and val > 0:
+                    out[label] = round(val / 1e8 if val > 1e6 else val, 2)
+        return out
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("新浪指数实时成交额获取失败：%s", exc)
+        return {}
+
+
+def _load_turnover_cache(cache_path: Path | None) -> dict[str, dict[str, float]]:
+    if cache_path is None or not cache_path.exists():
+        return {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _save_turnover_cache(cache_path: Path | None, history: dict[str, dict[str, float]]) -> None:
+    if cache_path is None or not history:
+        return
+    # 仅保留最近 30 个交易日，防止文件膨胀
+    trimmed = dict(sorted(history.items())[-30:])
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(trimmed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(cache_path)
+
+
 def fetch_core_indices_and_turnover(
     now_cn: dt.datetime,
     min_delay: float,
     max_delay: float,
+    output_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dt.date | None]:
     """抓取 6 大核心指数 K 线/均线 + 沪深京三市成交额与 5 日均量。"""
     index_rows: list[dict[str, Any]] = []
     cached_dfs: dict[str, pd.DataFrame] = {}
+    recent_trade_dates: list[dt.date] = []
     latest_date: dt.date | None = None
 
     for name, em_code, sina_code in CORE_INDICES:
@@ -153,6 +294,9 @@ def fetch_core_indices_and_turnover(
         df["ma5"] = df["close"].rolling(5).mean()
         df["ma10"] = df["close"].rolling(10).mean()
         df["ma20"] = df["close"].rolling(20).mean()
+
+        if em_code == "000001":
+            recent_trade_dates = list(df["date"].tail(8))
 
         last = df.iloc[-1]
         d_val: dt.date = last["date"]
@@ -179,63 +323,121 @@ def fetch_core_indices_and_turnover(
         )
 
     # 全市场成交额（沪深京三市，单位：亿元）
-    turnover_info: dict[str, Any] | None = None
-    amt_series_list: list[pd.Series] = []
-    breakdown_latest: dict[str, float] = {}
+    cache_path = (output_dir / "turnover_history.json") if output_dir is not None else None
+    turnover_history = _load_turnover_cache(cache_path)
 
-    for label, code in TURNOVER_INDICES:
-        df = cached_dfs.get(code)
-        if df is None:
-            sina_code = f"sz{code}" if code.startswith("399") else (f"sh{code}" if code.startswith("000") else "")
-            df = _fetch_index_daily_df(code, sina_code, now_cn)
-            _sleep(min_delay, max_delay)
-        if df is not None and "amount" in df.columns and not df["amount"].isna().all():
-            s = pd.Series(df["amount"].values, index=df["date"], name=label).dropna()
-            if not s.empty:
-                amt_series_list.append(s)
-                breakdown_latest[label] = round(float(s.iloc[-1]) / 1e8, 2)
+    # 优先 1：如果东财 push2 未熔断，直接从东财日线取近 8 日沪/深/北成交额
+    if not _EM_PUSH2_BLOCKED:
+        em_series: dict[str, pd.Series] = {}
+        for label, code, sina_code in TURNOVER_INDICES:
+            df = cached_dfs.get(code)
+            if df is None:
+                df = _fetch_index_daily_df(code, sina_code, now_cn)
+                _sleep(min_delay, max_delay)
+            if df is not None and "amount" in df.columns and not df["amount"].isna().all():
+                em_series[label] = pd.Series(df["amount"].values / 1e8, index=df["date"]).dropna()
+        if "沪市" in em_series and "深市" in em_series:
+            for d in em_series["沪市"].index.intersection(em_series["深市"].index):
+                sse_v = round(float(em_series["沪市"].loc[d]), 2)
+                szse_v = round(float(em_series["深市"].loc[d]), 2)
+                bse_v = round(float(em_series["北交"].loc[d]), 2) if ("北交" in em_series and d in em_series["北交"].index) else 0.0
+                turnover_history[d.isoformat()] = {
+                    "沪市": sse_v,
+                    "深市": szse_v,
+                    "北交": bse_v,
+                    "total": round(sse_v + szse_v + bse_v, 2),
+                }
 
-    if len(amt_series_list) >= 2:
-        amt_df = pd.concat(amt_series_list, axis=1).sort_index()
-        # 沪市与深市必须同时存在，北交所缺失时填 0 避免整日被丢弃
-        req_cols = [c for c in ("沪市", "深市") if c in amt_df.columns]
-        amt_df = amt_df.dropna(subset=req_cols).fillna(0.0)
-        if len(amt_df) >= 2:
-            total_yi = amt_df.sum(axis=1) / 1e8
-            today_amt = float(total_yi.iloc[-1])
-            prev_amt = float(total_yi.iloc[-2])
-            diff_prev = today_amt - prev_amt
-            pct_prev = (diff_prev / prev_amt * 100.0) if prev_amt > 0 else None
-
-            ma5_amt = float(total_yi.tail(5).mean())
-            diff_ma5 = today_amt - ma5_amt
-            pct_ma5 = (diff_ma5 / ma5_amt * 100.0) if ma5_amt > 0 else None
-
-            turnover_info = {
-                "date": total_yi.index[-1].isoformat(),
-                "unit": "亿元",
-                "today": round(today_amt, 0),
-                "prev": round(prev_amt, 0),
-                "diff_prev": round(diff_prev, 0),
-                "pct_prev": round(pct_prev, 2) if pct_prev is not None else None,
-                "ma5": round(ma5_amt, 0),
-                "diff_ma5": round(diff_ma5, 0),
-                "pct_ma5": round(pct_ma5, 2) if pct_ma5 is not None else None,
-                "breakdown": breakdown_latest,
+    # 优先 2（抗 push2 限流主力方案）：新浪实时当日成交额 + 上交所/深交所官方历史日成交补齐近 6 天
+    target_dates = recent_trade_dates[-6:] if recent_trade_dates else ([latest_date] if latest_date else [])
+    if target_dates:
+        # 2a. 当日最新实时成交额（15:02 即可拿到，不依赖交易所盘后延时报表）
+        today_d = target_dates[-1]
+        sina_today = _fetch_sina_today_turnover_yi()
+        if "沪市" in sina_today and "深市" in sina_today:
+            sse_v = sina_today["沪市"]
+            szse_v = sina_today["深市"]
+            bse_v = sina_today.get("北交", 0.0)
+            turnover_history[today_d.isoformat()] = {
+                "沪市": sse_v,
+                "深市": szse_v,
+                "北交": bse_v,
+                "total": round(sse_v + szse_v + bse_v, 2),
             }
-            logger.info("全市场成交额采集成功：今日 %.0f 亿（分项：%s）", today_amt, breakdown_latest)
+            logger.info("新浪实时三市成交额（%s）：%.0f 亿（%s）", today_d, sse_v + szse_v + bse_v, sina_today)
+        _sleep(min_delay, max_delay)
+
+        # 2b. 仅对本地缓存中缺失的历史交易日查询上交所 + 深交所官方日概况
+        for d in target_dates:
+            d_str = d.isoformat()
+            if d_str in turnover_history and turnover_history[d_str].get("total", 0) > 1000:
+                continue
+            ymd = d.strftime("%Y%m%d")
+            sse_v = _fetch_sse_day_turnover_yi(ymd)
+            _sleep(0.5, 1.0)
+            szse_v = _fetch_szse_day_turnover_yi(ymd)
+            _sleep(0.5, 1.0)
+            if sse_v is not None and szse_v is not None:
+                # 交易所日概况不含北交所时，北交所留 0 并保留真实沪深总和
+                turnover_history[d_str] = {
+                    "沪市": sse_v,
+                    "深市": szse_v,
+                    "北交": 0.0,
+                    "total": round(sse_v + szse_v, 2),
+                }
+                logger.info("官方交易所成交额（%s）：沪 %.0f + 深 %.0f = %.0f 亿", d_str, sse_v, szse_v, sse_v + szse_v)
+
+    _save_turnover_cache(cache_path, turnover_history)
+
+    turnover_info: dict[str, Any] | None = None
+    valid_dates = sorted(k for k, v in turnover_history.items() if v.get("total", 0) > 1000)
+    if len(valid_dates) >= 2:
+        latest_k = valid_dates[-1]
+        prev_k = valid_dates[-2]
+        today_amt = float(turnover_history[latest_k]["total"])
+        prev_amt = float(turnover_history[prev_k]["total"])
+        diff_prev = today_amt - prev_amt
+        pct_prev = (diff_prev / prev_amt * 100.0) if prev_amt > 0 else None
+
+        last5_vals = [float(turnover_history[k]["total"]) for k in valid_dates[-5:]]
+        ma5_amt = sum(last5_vals) / len(last5_vals)
+        diff_ma5 = today_amt - ma5_amt
+        pct_ma5 = (diff_ma5 / ma5_amt * 100.0) if ma5_amt > 0 else None
+
+        turnover_info = {
+            "date": latest_k,
+            "unit": "亿元",
+            "today": round(today_amt, 0),
+            "prev": round(prev_amt, 0),
+            "diff_prev": round(diff_prev, 0),
+            "pct_prev": round(pct_prev, 2) if pct_prev is not None else None,
+            "ma5": round(ma5_amt, 0),
+            "diff_ma5": round(diff_ma5, 0),
+            "pct_ma5": round(pct_ma5, 2) if pct_ma5 is not None else None,
+            "breakdown": {
+                k: v for k, v in turnover_history[latest_k].items() if k in ("沪市", "深市", "北交")
+            },
+        }
+        logger.info("全市场成交额汇总完成：今日 %.0f 亿，昨日 %.0f 亿，5日均量 %.0f 亿", today_amt, prev_amt, ma5_amt)
+    elif len(valid_dates) == 1:
+        latest_k = valid_dates[-1]
+        today_amt = float(turnover_history[latest_k]["total"])
+        turnover_info = {
+            "date": latest_k,
+            "unit": "亿元",
+            "today": round(today_amt, 0),
+            "prev": None,
+            "diff_prev": None,
+            "pct_prev": None,
+            "ma5": None,
+            "diff_ma5": None,
+            "pct_ma5": None,
+            "breakdown": {
+                k: v for k, v in turnover_history[latest_k].items() if k in ("沪市", "深市", "北交")
+            },
+        }
 
     return index_rows, turnover_info, latest_date
-
-
-def _parse_float_any(val: Any) -> float | None:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return None
-    s = str(val).strip().replace("%", "").replace(",", "")
-    try:
-        return float(s)
-    except ValueError:
-        return None
 
 
 def fetch_sentiment(trade_date: dt.date, min_delay: float, max_delay: float) -> dict[str, Any]:
@@ -243,7 +445,6 @@ def fetch_sentiment(trade_date: dt.date, min_delay: float, max_delay: float) -> 
     result: dict[str, Any] = {"date": trade_date.isoformat()}
     date_ymd = trade_date.strftime("%Y%m%d")
 
-    # 1. 乐咕乐股赚钱效应（上涨 / 下跌 / 平盘 / 真实涨停 / 真实跌停）
     legu_fn = _resolve_ak("stock_market_activity_legu")
     if legu_fn is not None:
         try:
@@ -271,7 +472,6 @@ def fetch_sentiment(trade_date: dt.date, min_delay: float, max_delay: float) -> 
             logger.warning("乐咕乐股赚钱效应获取失败：%s", exc)
         _sleep(min_delay, max_delay)
 
-    # 2. 东财涨停股池（涨停非ST + 最高连板）
     zt_fn = _resolve_ak("stock_zt_pool_em")
     if zt_fn is not None:
         try:
@@ -290,7 +490,6 @@ def fetch_sentiment(trade_date: dt.date, min_delay: float, max_delay: float) -> 
             logger.warning("涨停股池获取失败：%s", exc)
         _sleep(min_delay, max_delay)
 
-    # 3. 东财跌停股池（跌停非ST）
     dt_fn = _resolve_ak("stock_zt_pool_dtgc_em")
     if dt_fn is not None:
         try:
@@ -304,7 +503,6 @@ def fetch_sentiment(trade_date: dt.date, min_delay: float, max_delay: float) -> 
             logger.warning("跌停股池获取失败：%s", exc)
         _sleep(min_delay, max_delay)
 
-    # 4. 东财炸板股池（炸板数 + 封板率）
     zb_fn = _resolve_ak("stock_zt_pool_zbgc_em")
     if zb_fn is not None:
         try:
@@ -318,7 +516,6 @@ def fetch_sentiment(trade_date: dt.date, min_delay: float, max_delay: float) -> 
             logger.warning("炸板股池获取失败：%s", exc)
         _sleep(min_delay, max_delay)
 
-    # 5. 东财昨日涨停股池（昨日涨停今日平均表现）
     prev_zt_fn = _resolve_ak("stock_zt_pool_previous_em")
     if prev_zt_fn is not None:
         try:
@@ -333,7 +530,6 @@ def fetch_sentiment(trade_date: dt.date, min_delay: float, max_delay: float) -> 
         except Exception as exc:  # noqa: BLE001
             logger.warning("昨日涨停股池获取失败：%s", exc)
 
-    # 兜底：若东财涨跌停池失败，使用乐咕乐股真实涨跌停数
     if "zt_non_st" not in result and "legu_real_zt" in result:
         result["zt_non_st"] = result["legu_real_zt"]
     if "dt_non_st" not in result and "legu_real_dt" in result:
@@ -351,7 +547,6 @@ def fetch_hk_and_southbound(min_delay: float, max_delay: float) -> dict[str, Any
     """抓取港股主要指数（恒生指数、恒生科技）与南向资金 15:00 净流入。"""
     hk_info: dict[str, Any] = {}
 
-    # 1. 恒生指数 & 恒生科技（优先实时行情，回退新浪日线）
     spot_fn = _resolve_ak("index_hk_spot_sina", "stock_hk_index_spot_sina", "index_hk_spot_em", "stock_hk_index_spot_em")
     if spot_fn is not None:
         try:
@@ -376,7 +571,6 @@ def fetch_hk_and_southbound(min_delay: float, max_delay: float) -> dict[str, Any
             logger.warning("港股指数实时行情获取失败：%s", exc)
         _sleep(min_delay, max_delay)
 
-    # 若实时行情未命中恒指或恒科，回退新浪港股指数日线
     daily_hk_fn = _resolve_ak("index_hk_daily_sina", "stock_hk_index_daily_sina")
     if daily_hk_fn is not None:
         for key, sym in (("hsi_pct", "HSI"), ("hstech_pct", "HSTECH")):
@@ -392,17 +586,13 @@ def fetch_hk_and_southbound(min_delay: float, max_delay: float) -> dict[str, Any
                 logger.warning("港股日线 %s 失败：%s", sym, exc)
             _sleep(min_delay, max_delay)
 
-    # 2. 南向资金 15:00 净流入（优先分钟流向取 <=15:00，回退汇总接口）
     min_hsgt_fn = _resolve_ak("stock_hsgt_fund_min_em")
     if min_hsgt_fn is not None:
         try:
             df_sb = _retry(lambda: min_hsgt_fn(symbol="南向资金"), desc="南向资金分钟流向")
             if df_sb is not None and not df_sb.empty:
                 time_col = next((c for c in ("时间", "time") if c in df_sb.columns), None)
-                val_col = next((c for c in ("南向资金", "港股通") if c in df_sb.columns), None)
-                if val_col is None:
-                    # 兜底取最后一列数值列
-                    val_col = df_sb.columns[-1]
+                val_col = next((c for c in ("南向资金", "港股通") if c in df_sb.columns), df_sb.columns[-1])
                 sub = df_sb.copy()
                 if time_col:
                     t_str = sub[time_col].astype(str)
@@ -412,7 +602,6 @@ def fetch_hk_and_southbound(min_delay: float, max_delay: float) -> dict[str, Any
                 vals = pd.to_numeric(sub[val_col], errors="coerce").dropna()
                 if not vals.empty:
                     raw_val = float(vals.iloc[-1])
-                    # 东财分钟流向单位通常为万元，绝对值较大时换算为亿元
                     hk_info["southbound_net_inflow"] = round(raw_val / 10000.0 if abs(raw_val) > 500 else raw_val, 2)
                     hk_info["southbound_unit"] = "亿港元"
                     logger.info("南向 15:00 净流入获取成功：%.2f 亿港元", hk_info["southbound_net_inflow"])
@@ -444,10 +633,13 @@ def fetch_market_review(
     now_cn: dt.datetime,
     min_delay: float = 1.2,
     max_delay: float = 2.5,
+    output_dir: Path | None = None,
 ) -> dict[str, Any]:
     """汇总抓取 4 大复盘模块，任意子模块失败不影响其余模块返回。"""
     logger.info("开始采集收盘复盘数据（核心指数/三市成交额/短线情绪/港股南向）...")
-    indices, turnover, latest_date = fetch_core_indices_and_turnover(now_cn, min_delay, max_delay)
+    indices, turnover, latest_date = fetch_core_indices_and_turnover(
+        now_cn, min_delay, max_delay, output_dir=output_dir
+    )
     trade_date = latest_date or now_cn.date()
 
     sentiment = fetch_sentiment(trade_date, min_delay, max_delay)
