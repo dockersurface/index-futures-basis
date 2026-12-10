@@ -631,8 +631,17 @@ def build_payload(
     return payload, csv_df, daily_csv_df
 
 
-def build_compact_outputs(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    """根据完整 payload 生成 <1 KB 的极简 latest.json 与 summary.txt，防止网页读取工具截断。"""
+def _pad_cjk(text: str, width: int) -> str:
+    """按东亚宽字符对齐文本，确保纯文本表格列整齐。"""
+    disp_len = sum(2 if ord(ch) > 127 else 1 for ch in text)
+    return text + " " * max(1, width - disp_len)
+
+
+def build_compact_outputs(
+    payload: dict[str, Any],
+    market_review: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
+    """根据完整 payload 与复盘数据生成极简 latest.json 与 summary.txt，防止网页读取工具截断。"""
     groups = payload.get("groups", [])
     order = ("IH", "IF", "IC", "IM")
     group_by_prefix = {g["prefix"]: g for g in groups}
@@ -678,17 +687,89 @@ def build_compact_outputs(payload: dict[str, Any]) -> tuple[dict[str, Any], str]
         "latest_basis": latest_basis,
         "close_1500_basis_5d": close_1500_basis_5d,
     }
+    if market_review:
+        latest_json["market_review"] = market_review
 
-    def fmt_val(v: float | None) -> str:
-        return f"{v:+.2f}" if isinstance(v, (int, float)) else "-"
+    def fmt_val(v: float | None, signed: bool = True, digits: int = 2) -> str:
+        if not isinstance(v, (int, float)):
+            return "-"
+        return f"{v:+.{digits}f}" if signed else f"{v:.{digits}f}"
+
+    def fmt_pct(v: float | None) -> str:
+        return f"{v:+.2f}%" if isinstance(v, (int, float)) else "-"
+
+    def fmt_int(v: float | int | None, signed: bool = False) -> str:
+        if not isinstance(v, (int, float)):
+            return "-"
+        return f"{int(round(v)):+d}" if signed else f"{int(round(v))}"
 
     lines = [
         f"updated_at: {payload.get('updated_at')} ({payload.get('timezone', 'Asia/Shanghai')})",
         "near_contracts: " + " ".join(f"{k}={v}" for k, v in near_contracts.items()),
-        "",
-        "[近5日 15:00 收盘期差（当月，期货-现货）]",
-        "日期          IH       IF       IC       IM",
     ]
+
+    # 1. 核心指数 K 线与均线
+    core_indices = (market_review or {}).get("core_indices") or []
+    if core_indices:
+        lines.append("")
+        lines.append("[核心指数 K线与均线（15:00收盘）]")
+        lines.append(
+            f"{_pad_cjk('指数', 10)}{'收盘':>9} {'涨跌幅':>8} {'开盘':>9} {'最高':>9} {'最低':>9} {'MA5':>9} {'MA10':>9} {'MA20':>9}"
+        )
+        for item in core_indices:
+            lines.append(
+                f"{_pad_cjk(item['name'], 10)}"
+                f"{fmt_val(item.get('close'), signed=False):>9} "
+                f"{fmt_pct(item.get('pct_chg')):>8} "
+                f"{fmt_val(item.get('open'), signed=False):>9} "
+                f"{fmt_val(item.get('high'), signed=False):>9} "
+                f"{fmt_val(item.get('low'), signed=False):>9} "
+                f"{fmt_val(item.get('ma5'), signed=False):>9} "
+                f"{fmt_val(item.get('ma10'), signed=False):>9} "
+                f"{fmt_val(item.get('ma20'), signed=False):>9}"
+            )
+
+    # 2. 全市场成交额
+    turnover = (market_review or {}).get("market_turnover")
+    if isinstance(turnover, dict) and turnover.get("today") is not None:
+        lines.append("")
+        lines.append("[全市场成交额（沪深京三市，单位：亿元）]")
+        lines.append(
+            f"今日成交额: {fmt_int(turnover.get('today'))} | "
+            f"昨日成交额: {fmt_int(turnover.get('prev'))} | "
+            f"较昨日: {fmt_int(turnover.get('diff_prev'), signed=True)} ({fmt_pct(turnover.get('pct_prev'))})"
+        )
+        lines.append(
+            f"5日均量: {fmt_int(turnover.get('ma5'))} | "
+            f"较5日均量: {fmt_int(turnover.get('diff_ma5'), signed=True)} ({fmt_pct(turnover.get('pct_ma5'))})"
+        )
+
+    # 3. 涨跌比与短线情绪
+    sent = (market_review or {}).get("sentiment")
+    if isinstance(sent, dict) and any(
+        k in sent for k in ("up", "zt_non_st", "dt_non_st", "zb_count", "max_consecutive", "prev_zt_perf")
+    ):
+        lines.append("")
+        lines.append("[涨跌比与短线情绪（爆破点与接力）]")
+        up_ratio_str = f"{sent['up_ratio']:.2f}%" if isinstance(sent.get("up_ratio"), (int, float)) else "-"
+        seal_str = f"{sent['seal_rate']:.2f}%" if isinstance(sent.get("seal_rate"), (int, float)) else "-"
+        max_lb_str = f"{sent['max_consecutive']}板" if isinstance(sent.get("max_consecutive"), int) else "-"
+        lines.append(
+            f"上涨: {fmt_int(sent.get('up'))} | 下跌: {fmt_int(sent.get('down'))} | "
+            f"平盘: {fmt_int(sent.get('flat'))} | 上涨占比: {up_ratio_str}"
+        )
+        lines.append(
+            f"涨停(非ST): {fmt_int(sent.get('zt_non_st'))} | 跌停(非ST): {fmt_int(sent.get('dt_non_st'))} | "
+            f"炸板数: {fmt_int(sent.get('zb_count'))} | 封板率: {seal_str}"
+        )
+        lines.append(
+            f"最高连板: {max_lb_str} | 昨日涨停今日表现: {fmt_pct(sent.get('prev_zt_perf'))}"
+        )
+
+    # 4. 近 5 日 15:00 收盘期差
+    lines.append("")
+    lines.append("[近5日 15:00 收盘期差（当月，期货-现货）]")
+    lines.append("日期          IH       IF       IC       IM")
     for row in close_1500_basis_5d:
         lines.append(
             f"{row['date']}  "
@@ -698,6 +779,7 @@ def build_compact_outputs(payload: dict[str, Any]) -> tuple[dict[str, Any], str]
             f"{fmt_val(row.get('IM')):>7}"
         )
 
+    # 5. 最新各期限期差
     lines.append("")
     lines.append("[最新各期限期差（当月 / 次月 / 季月）]")
     for prefix in order:
@@ -712,12 +794,38 @@ def build_compact_outputs(payload: dict[str, Any]) -> tuple[dict[str, Any], str]
             parts.append(f"{c}:{fmt_val(b)}")
         lines.append(f"{prefix}({g['name']} 现货{sp_str}): " + " | ".join(parts))
 
+    # 6. 15:00 港股与南向快照
+    hk = (market_review or {}).get("hk_snapshot")
+    if isinstance(hk, dict) and any(k in hk for k in ("hsi_pct", "hstech_pct", "southbound_net_inflow")):
+        sb_val = hk.get("southbound_net_inflow")
+        sb_unit = hk.get("southbound_unit", "亿港元")
+        sb_str = f"{sb_val:+.2f}{sb_unit}" if isinstance(sb_val, (int, float)) else "-"
+        lines.append("")
+        lines.append("[15:00 港股与南向快照]")
+        lines.append(
+            f"恒生指数: {fmt_pct(hk.get('hsi_pct'))} | "
+            f"恒生科技: {fmt_pct(hk.get('hstech_pct'))} | "
+            f"南向15:00净流入: {sb_str}"
+        )
+
     summary_txt = "\n".join(lines) + "\n"
     return latest_json, summary_txt
 
 
+def load_cached_market_review(latest_json_path: Path) -> dict[str, Any] | None:
+    """盘中仅抓期差时，沿用上一次收盘保存的 market_review 快照。"""
+    if not latest_json_path.exists():
+        return None
+    try:
+        old = json.loads(latest_json_path.read_text(encoding="utf-8"))
+        review = old.get("market_review")
+        return review if isinstance(review, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="抓取股指期货期差数据并生成 JSON/CSV")
+    parser = argparse.ArgumentParser(description="抓取股指期货期差数据并生成 JSON/CSV/复盘摘要")
     parser.add_argument(
         "--month",
         type=str,
@@ -747,6 +855,12 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_MAX_DELAY,
         help=f"每次接口请求之间的最大随机间隔秒数（默认 {DEFAULT_MAX_DELAY}）",
     )
+    parser.add_argument(
+        "--review-mode",
+        choices=("auto", "always", "never"),
+        default="auto",
+        help="收盘复盘数据采集模式：auto=北京时间 14:58 后自动采集（盘中沿用缓存）；always=强制采集；never=跳过",
+    )
     return parser.parse_args()
 
 
@@ -774,13 +888,32 @@ def main() -> int:
         logger.error("数据采集失败：%s", exc)
         return 1
 
-    latest_json_obj, summary_txt = build_compact_outputs(payload)
+    latest_json_path = args.output_dir / "latest.json"
+    market_review: dict[str, Any] | None = None
+    should_fetch_review = args.review_mode == "always" or (
+        args.review_mode == "auto" and now_cn.time() >= dt.time(14, 58)
+    )
+    if should_fetch_review:
+        try:
+            from fetch_market_review import fetch_market_review
+
+            market_review = fetch_market_review(
+                now_cn=now_cn,
+                min_delay=args.min_delay,
+                max_delay=args.max_delay,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("收盘复盘模块采集异常，回退沿用历史缓存：%s", exc)
+            market_review = load_cached_market_review(latest_json_path)
+    elif args.review_mode == "auto":
+        market_review = load_cached_market_review(latest_json_path)
+
+    latest_json_obj, summary_txt = build_compact_outputs(payload, market_review=market_review)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     json_path = args.output_dir / "basis.json"
     csv_path = args.output_dir / "basis_latest.csv"
     daily_csv_path = args.output_dir / "basis_daily_1500.csv"
-    latest_json_path = args.output_dir / "latest.json"
     summary_txt_path = args.output_dir / "summary.txt"
 
     # 原子写入，避免异常中断留下半截文件

@@ -28,7 +28,7 @@ on:
       - main
     paths:
       - 'docs/**'
-      - 'scripts/fetch_basis.py'
+      - 'scripts/*.py'
       - '.github/workflows/update-and-deploy.yml'
 
 permissions:
@@ -47,7 +47,7 @@ jobs:
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.skip_fetch != true)
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -65,14 +65,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Fetch basis data via akshare
+      - name: Fetch basis & post-close market review via akshare
         env:
           MANUAL_MONTH: ${{ inputs.month || '' }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          REVIEW_MODE="auto"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            REVIEW_MODE="always"
+          fi
           if [ -n "$MANUAL_MONTH" ]; then
-            python scripts/fetch_basis.py --month "$MANUAL_MONTH"
+            python scripts/fetch_basis.py --month "$MANUAL_MONTH" --review-mode "$REVIEW_MODE"
           else
-            python scripts/fetch_basis.py
+            python scripts/fetch_basis.py --review-mode "$REVIEW_MODE"
           fi
 
       - name: Commit and push updated data
