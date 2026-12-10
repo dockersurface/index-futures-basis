@@ -2,27 +2,53 @@
 """收盘复盘数据采集模块（核心指数 K 线/均线、沪深京三市成交额、涨跌比与短线情绪、港股与南向 15:00 快照）。
 
 特性：
+- 优先接入同花顺实时接口：全市场涨跌家数（up_down_distribution）与沪深京三市成交额分时含预测（turnover_minute）。
 - 东财 push2 限流熔断：一旦检测到 push2 断连/限流，立刻跳过后续 push2 重试并直切新浪/交易所官方接口，大幅缩短耗时。
-- 所有子模块均独立容错，任意接口偶发限流/超时仅返回 None，不影响主流程的期差数据更新。
+- 所有子模块均独立容错与多源兜底（同花顺 -> 乐咕乐股 / 新浪 / 沪深交易所），任意接口偶发限流/超时不影响主流程的期差数据更新。
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import gzip
 import json
 import logging
 import random
+import re
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 import akshare as ak
 import pandas as pd
 
+try:
+    import requests as _requests
+except ImportError:  # pragma: no cover
+    _requests = None
+
 logger = logging.getLogger("fetch_market_review")
 
 # 单次运行内的东财 push2 熔断标记（避免对已被临时限流的 IP 反复重试耗尽时间）
 _EM_PUSH2_BLOCKED = False
+
+# 同花顺公开行情接口（最近交易日涨跌家数 & 沪深京三市成交额分时含预测）
+THS_UP_DOWN_URL = "https://dq.10jqka.com.cn/fuyao/up_down_distribution/distribution/v2/realtime"
+THS_TURNOVER_MINUTE_URL = (
+    "https://dq.10jqka.com.cn/fuyao/market_analysis_api/chart/v1/get_chart_data?chart_key=turnover_minute"
+)
+THS_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/128.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://q.10jqka.com.cn/",
+    "Origin": "https://q.10jqka.com.cn",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
 
 CORE_INDICES: list[tuple[str, str, str]] = [
     # (显示名称, 东财6位代码, 新浪带前缀代码)
@@ -34,7 +60,7 @@ CORE_INDICES: list[tuple[str, str, str]] = [
     ("中证1000", "000852", "sh000852"),
 ]
 
-# 全市场成交额组成：上证综指(沪市) + 深证综指(深市全市场) + 北证50(北交所)
+# 全市场成交额组成兜底：上证综指(沪市) + 深证综指(深市全市场) + 北证50(北交所)
 TURNOVER_INDICES: list[tuple[str, str, str]] = [
     ("沪市", "000001", "sh000001"),
     ("深市", "399106", "sz399106"),
@@ -108,6 +134,270 @@ def _parse_float_any(val: Any) -> float | None:
         return float(s)
     except ValueError:
         return None
+
+
+def _parse_amount_yi(val: Any, unit_hint: str = "") -> float | None:
+    """将金额字段统一换算为「亿元」，自动兼容字符串单位（万亿/亿/万）与纯数值量级（元/万元/亿元）。"""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+    raw_str = str(val).strip().replace(",", "")
+    if not raw_str or raw_str in ("-", "--", "None", "null"):
+        return None
+    m = re.search(r"[+-]?\d+(?:\.\d+)?", raw_str)
+    if not m:
+        return None
+    num = float(m.group(0))
+    hint = f"{raw_str} {unit_hint or ''}".strip()
+
+    if "万亿" in hint:
+        return round(num * 10000.0, 2)
+    if "亿" in hint:
+        return round(num, 2)
+    if "万" in hint:
+        return round(num / 10000.0, 2)
+    if "元" in hint:
+        return round(num / 1e8, 2)
+
+    # 无显式单位时按 A 股全市场成交额量级推断
+    if abs(num) >= 1e10:  # >= 100 亿元（单位：元）
+        return round(num / 1e8, 2)
+    if abs(num) >= 1e6:  # >= 100 万万元 = 100 亿元（单位：万元）
+        return round(num / 1e4, 2)
+    return round(num, 2)
+
+
+def _fetch_ths_json(url: str, desc: str, timeout: int = 12) -> dict[str, Any] | None:
+    """请求同花顺公开 JSON 接口（带常规浏览器 Referer/UA 与重试）。"""
+
+    def _do_req() -> dict[str, Any]:
+        if _requests is not None:
+            resp = _requests.get(url, headers=THS_HEADERS, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+        else:
+            req = urllib.request.Request(url, headers=THS_HEADERS, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+                raw_bytes = resp.read()
+                if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                    raw_bytes = gzip.decompress(raw_bytes)
+                data = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"{desc} 返回非 JSON 对象")
+        status_code = data.get("status_code", data.get("code"))
+        if status_code not in (None, 0, "0", 200, "200"):
+            raise RuntimeError(f"{desc} 状态码异常：{status_code} ({data.get('status_msg') or data.get('msg')})")
+        return data
+
+    try:
+        return _retry(_do_req, desc=desc, retries=2, base_delay=1.5)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("%s 请求失败：%s", desc, exc)
+        return None
+
+
+def _pick_first_int(mapping: dict[str, Any], keys: tuple[str, ...]) -> int | None:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            v = _parse_float_any(mapping[key])
+            if v is not None:
+                return int(round(v))
+    return None
+
+
+def fetch_ths_up_down() -> dict[str, Any] | None:
+    """从同花顺实时涨跌分布接口提取全市场上涨/下跌/平盘/涨停/跌停家数。"""
+    payload = _fetch_ths_json(THS_UP_DOWN_URL, desc="同花顺涨跌家数(realtime)")
+    if not payload:
+        return None
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        return None
+
+    logger.info("同花顺涨跌分布返回字段：%s", list(data.keys())[:20])
+
+    candidates = [data]
+    for sub_key in ("summary", "stat", "distribution", "overview", "realtime"):
+        sub = data.get(sub_key)
+        if isinstance(sub, dict):
+            candidates.append(sub)
+
+    up = down = flat = limit_up = limit_down = None
+    for src in candidates:
+        if up is None:
+            up = _pick_first_int(src, ("up", "rise_num", "up_num", "rise", "upCount", "riseCount", "up_count"))
+        if down is None:
+            down = _pick_first_int(src, ("down", "fall_num", "down_num", "fall", "downCount", "fallCount", "down_count"))
+        if flat is None:
+            flat = _pick_first_int(src, ("flat", "flat_num", "equal_num", "unchanged", "flatCount", "flat_count"))
+        if limit_up is None:
+            limit_up = _pick_first_int(
+                src, ("limit_up", "rise_limit_num", "up_limit", "limitUp", "zt_num", "limit_up_count")
+            )
+        if limit_down is None:
+            limit_down = _pick_first_int(
+                src, ("limit_down", "fall_limit_num", "down_limit", "limitDown", "dt_num", "limit_down_count")
+            )
+
+    if up is None or down is None:
+        logger.warning("同花顺涨跌分布未解析到 up/down 字段，将回退到乐咕乐股")
+        return None
+
+    flat_val = flat if flat is not None else 0
+    total = up + down + flat_val
+    out: dict[str, Any] = {
+        "up": up,
+        "down": down,
+        "flat": flat_val,
+        "source": "10jqka",
+    }
+    if total > 0:
+        out["up_ratio"] = round(up / total * 100.0, 2)
+    if limit_up is not None:
+        out["limit_up"] = limit_up
+    if limit_down is not None:
+        out["limit_down"] = limit_down
+    upd = data.get("last_update_time") or data.get("update_time") or data.get("time")
+    if upd:
+        out["update_time"] = str(upd)
+
+    logger.info(
+        "同花顺涨跌家数获取成功：涨%d 跌%d 平%d（涨停%s 跌停%s）",
+        up,
+        down,
+        flat_val,
+        limit_up,
+        limit_down,
+    )
+    return out
+
+
+def fetch_ths_turnover() -> dict[str, Any] | None:
+    """从同花顺成交额分时接口提取沪深京三市当日成交额、昨日成交额与盘中预测全天成交额（亿元）。"""
+    payload = _fetch_ths_json(THS_TURNOVER_MINUTE_URL, desc="同花顺成交额分时(turnover_minute)")
+    if not payload:
+        return None
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        return None
+
+    # 收集 charts.header（兼容 charts 为 dict 或 list）
+    header_items: list[dict[str, Any]] = []
+    header_kv: dict[str, tuple[Any, str]] = {}
+
+    def _collect_header(obj: Any) -> None:
+        if isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, dict):
+                    header_items.append(item)
+                    k = str(
+                        item.get("key")
+                        or item.get("code")
+                        or item.get("field")
+                        or item.get("name")
+                        or item.get("title")
+                        or ""
+                    ).strip()
+                    v = item.get("val", item.get("value", item.get("num", item.get("data"))))
+                    u = str(item.get("unit") or item.get("suffix") or item.get("title") or item.get("name") or "")
+                    if k:
+                        header_kv[k.lower()] = (v, u)
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(v, dict):
+                    val = v.get("val", v.get("value", v.get("num")))
+                    u = str(v.get("unit") or v.get("title") or "")
+                    header_kv[str(k).lower()] = (val, u)
+                else:
+                    header_kv[str(k).lower()] = (v, "")
+
+    charts = data.get("charts")
+    if isinstance(charts, dict):
+        _collect_header(charts.get("header"))
+    elif isinstance(charts, list):
+        for ch in charts:
+            if isinstance(ch, dict):
+                _collect_header(ch.get("header"))
+    if "header" in data:
+        _collect_header(data.get("header"))
+
+    # 也扫描 data 顶层常见键
+    for top_k in ("turnover", "turnover_pre", "turnover_change", "predict_turnover", "predict"):
+        if top_k in data and top_k not in header_kv:
+            header_kv[top_k] = (data[top_k], "")
+
+    logger.info(
+        "同花顺成交额返回结构：data_keys=%s, header=%s",
+        list(data.keys())[:12],
+        [(it.get("key") or it.get("title") or it.get("name"), it.get("val", it.get("value")), it.get("unit")) for it in header_items[:8]]
+        or list(header_kv.items())[:8],
+    )
+
+    def _find_amount(exact_keys: tuple[str, ...], title_includes: tuple[str, ...], title_excludes: tuple[str, ...] = ()) -> float | None:
+        for k in exact_keys:
+            if k in header_kv:
+                val, unit = header_kv[k]
+                parsed = _parse_amount_yi(val, unit)
+                if parsed is not None:
+                    return parsed
+        for it in header_items:
+            label = f"{it.get('key', '')} {it.get('name', '')} {it.get('title', '')}".lower()
+            if any(inc in label for inc in title_includes) and not any(exc in label for exc in title_excludes):
+                v = it.get("val", it.get("value", it.get("num")))
+                u = str(it.get("unit") or it.get("suffix") or label)
+                parsed = _parse_amount_yi(v, u)
+                if parsed is not None:
+                    return parsed
+        return None
+
+    today_yi = _find_amount(
+        ("turnover", "today_turnover", "total_turnover", "now_turnover", "amount"),
+        ("今日", "成交额", "两市成交", "三市成交"),
+        ("昨", "上日", "预测", "较", "同比", "变化", "增减", "差"),
+    )
+    prev_yi = _find_amount(
+        ("turnover_pre", "pre_turnover", "yesterday_turnover", "last_turnover", "pre_amount"),
+        ("昨日", "上日", "前日"),
+        ("预测", "较", "同比", "变化", "增减"),
+    )
+    predicted_yi = _find_amount(
+        ("predict_turnover", "predicted_turnover", "forecast_turnover", "est_turnover", "predict"),
+        ("预测", "预估", "预计"),
+    )
+
+    change_pct: float | None = None
+    for k in ("turnover_change", "change_rate", "turnover_ratio", "diff_ratio"):
+        if k in header_kv:
+            change_pct = _parse_float_any(header_kv[k][0])
+            if change_pct is not None:
+                break
+
+    if today_yi is None or today_yi <= 0:
+        logger.warning("同花顺成交额分时未解析到有效当日成交额，将回退到新浪/交易所方案")
+        return None
+
+    out: dict[str, Any] = {
+        "today": round(today_yi, 2),
+        "source": "10jqka",
+    }
+    if prev_yi is not None and prev_yi > 0:
+        out["prev"] = round(prev_yi, 2)
+    if predicted_yi is not None and predicted_yi > 0:
+        out["predicted"] = round(predicted_yi, 2)
+    if change_pct is not None:
+        out["change_pct"] = round(change_pct, 2)
+    upd = data.get("last_update_time") or data.get("update_time") or data.get("date")
+    if upd:
+        out["update_time"] = str(upd)
+
+    logger.info(
+        "同花顺成交额获取成功：今日 %.0f 亿，昨日 %s 亿，预测全天 %s 亿",
+        today_yi,
+        f"{prev_yi:.0f}" if prev_yi is not None else "-",
+        f"{predicted_yi:.0f}" if predicted_yi is not None else "-",
+    )
+    return out
 
 
 def _fetch_index_daily_df(em_code: str, sina_code: str, now_cn: dt.datetime) -> pd.DataFrame | None:
@@ -326,7 +616,11 @@ def fetch_core_indices_and_turnover(
     cache_path = (output_dir / "turnover_history.json") if output_dir is not None else None
     turnover_history = _load_turnover_cache(cache_path)
 
-    # 优先 1：如果东财 push2 未熔断，直接从东财日线取近 8 日沪/深/北成交额
+    # 优先 1：同花顺成交额分时接口（精确包含沪深京三市 + 昨日成交额 + 盘中预测全天成交额）
+    ths_turnover = fetch_ths_turnover()
+    _sleep(min_delay, max_delay)
+
+    # 优先 2：如果东财 push2 未熔断，补齐近 8 日沪/深/北历史成交额
     if not _EM_PUSH2_BLOCKED:
         em_series: dict[str, pd.Series] = {}
         for label, code, sina_code in TURNOVER_INDICES:
@@ -348,28 +642,64 @@ def fetch_core_indices_and_turnover(
                     "total": round(sse_v + szse_v + bse_v, 2),
                 }
 
-    # 优先 2（抗 push2 限流主力方案）：新浪实时当日成交额 + 上交所/深交所官方历史日成交补齐近 6 天
+    # 优先 3（抗 push2 限流主力）：结合同花顺精确三市总量 + 新浪实时沪深拆分 + 沪深交易所官方历史日成交补齐近 6 天
     target_dates = recent_trade_dates[-6:] if recent_trade_dates else ([latest_date] if latest_date else [])
+    is_post_close = bool(target_dates and (target_dates[-1] < now_cn.date() or now_cn.time() >= dt.time(14, 58)))
+    turnover_source = "sina_exchange"
+
     if target_dates:
-        # 2a. 当日最新实时成交额（15:02 即可拿到，不依赖交易所盘后延时报表）
         today_d = target_dates[-1]
+        today_k = today_d.isoformat()
         sina_today = _fetch_sina_today_turnover_yi()
-        if "沪市" in sina_today and "深市" in sina_today:
+
+        if ths_turnover and ths_turnover.get("today", 0) > 0:
+            turnover_source = "10jqka"
+            ths_total = float(ths_turnover["today"])
+            today_entry: dict[str, Any] = {"total": round(ths_total, 2), "source": "10jqka"}
+            if "沪市" in sina_today and "深市" in sina_today:
+                sse_v = sina_today["沪市"]
+                szse_v = sina_today["深市"]
+                bse_v = (
+                    round(max(0.0, ths_total - sse_v - szse_v), 2)
+                    if (sse_v + szse_v) <= ths_total * 1.02
+                    else sina_today.get("北交", 0.0)
+                )
+                today_entry.update({"沪市": sse_v, "深市": szse_v, "北交": bse_v})
+            # 仅在收盘后（或非当日历史收盘）才写入持久化历史缓存，避免盘中半天数据污染 5 日均量
+            if is_post_close and ths_total > 1000:
+                turnover_history[today_k] = today_entry
+                if len(target_dates) >= 2 and ths_turnover.get("prev", 0) > 1000:
+                    prev_k = target_dates[-2].isoformat()
+                    prev_old = turnover_history.get(prev_k, {})
+                    if prev_old.get("source") != "10jqka":
+                        prev_total = round(float(ths_turnover["prev"]), 2)
+                        updated_prev = dict(prev_old)
+                        if "沪市" in updated_prev and "深市" in updated_prev:
+                            hs_sum = float(updated_prev["沪市"]) + float(updated_prev["深市"])
+                            if hs_sum <= prev_total * 1.02:
+                                updated_prev["北交"] = round(max(0.0, prev_total - hs_sum), 2)
+                        updated_prev["total"] = prev_total
+                        updated_prev["source"] = "10jqka"
+                        turnover_history[prev_k] = updated_prev
+        elif "沪市" in sina_today and "深市" in sina_today:
             sse_v = sina_today["沪市"]
             szse_v = sina_today["深市"]
             bse_v = sina_today.get("北交", 0.0)
-            turnover_history[today_d.isoformat()] = {
-                "沪市": sse_v,
-                "深市": szse_v,
-                "北交": bse_v,
-                "total": round(sse_v + szse_v + bse_v, 2),
-            }
+            if is_post_close and (sse_v + szse_v + bse_v) > 1000:
+                turnover_history[today_k] = {
+                    "沪市": sse_v,
+                    "深市": szse_v,
+                    "北交": bse_v,
+                    "total": round(sse_v + szse_v + bse_v, 2),
+                }
             logger.info("新浪实时三市成交额（%s）：%.0f 亿（%s）", today_d, sse_v + szse_v + bse_v, sina_today)
         _sleep(min_delay, max_delay)
 
-        # 2b. 仅对本地缓存中缺失的历史交易日查询上交所 + 深交所官方日概况
+        # 仅对本地缓存中缺失的历史交易日查询上交所 + 深交所官方日概况
         for d in target_dates:
             d_str = d.isoformat()
+            if d == today_d and not is_post_close:
+                continue
             if d_str in turnover_history and turnover_history[d_str].get("total", 0) > 1000:
                 continue
             ymd = d.strftime("%Y%m%d")
@@ -391,7 +721,41 @@ def fetch_core_indices_and_turnover(
 
     turnover_info: dict[str, Any] | None = None
     valid_dates = sorted(k for k, v in turnover_history.items() if v.get("total", 0) > 1000)
-    if len(valid_dates) >= 2:
+
+    # 盘中强制采集（--review-mode always 且未到 14:58）时，直接展示同花顺当日实时成交与预测全天
+    if not is_post_close and ths_turnover and ths_turnover.get("today", 0) > 0:
+        today_amt = float(ths_turnover["today"])
+        prev_amt = ths_turnover.get("prev")
+        if prev_amt is None and valid_dates:
+            prev_amt = float(turnover_history[valid_dates[-1]]["total"])
+        diff_prev = (today_amt - float(prev_amt)) if prev_amt else None
+        pct_prev = (
+            ths_turnover.get("change_pct")
+            if ths_turnover.get("change_pct") is not None
+            else ((diff_prev / float(prev_amt) * 100.0) if (diff_prev is not None and prev_amt) else None)
+        )
+        ma5_amt = (
+            sum(float(turnover_history[k]["total"]) for k in valid_dates[-5:]) / min(len(valid_dates), 5)
+            if valid_dates
+            else None
+        )
+        base_for_ma5 = float(ths_turnover["predicted"]) if ths_turnover.get("predicted") else today_amt
+        diff_ma5 = (base_for_ma5 - ma5_amt) if ma5_amt else None
+        pct_ma5 = (diff_ma5 / ma5_amt * 100.0) if (diff_ma5 is not None and ma5_amt) else None
+        turnover_info = {
+            "date": now_cn.date().isoformat(),
+            "unit": "亿元",
+            "source": "10jqka",
+            "today": round(today_amt, 0),
+            "predicted": round(float(ths_turnover["predicted"]), 0) if ths_turnover.get("predicted") else None,
+            "prev": round(float(prev_amt), 0) if prev_amt else None,
+            "diff_prev": round(diff_prev, 0) if diff_prev is not None else None,
+            "pct_prev": round(pct_prev, 2) if pct_prev is not None else None,
+            "ma5": round(ma5_amt, 0) if ma5_amt is not None else None,
+            "diff_ma5": round(diff_ma5, 0) if diff_ma5 is not None else None,
+            "pct_ma5": round(pct_ma5, 2) if pct_ma5 is not None else None,
+        }
+    elif len(valid_dates) >= 2:
         latest_k = valid_dates[-1]
         prev_k = valid_dates[-2]
         today_amt = float(turnover_history[latest_k]["total"])
@@ -407,6 +771,7 @@ def fetch_core_indices_and_turnover(
         turnover_info = {
             "date": latest_k,
             "unit": "亿元",
+            "source": turnover_source,
             "today": round(today_amt, 0),
             "prev": round(prev_amt, 0),
             "diff_prev": round(diff_prev, 0),
@@ -418,13 +783,16 @@ def fetch_core_indices_and_turnover(
                 k: v for k, v in turnover_history[latest_k].items() if k in ("沪市", "深市", "北交")
             },
         }
-        logger.info("全市场成交额汇总完成：今日 %.0f 亿，昨日 %.0f 亿，5日均量 %.0f 亿", today_amt, prev_amt, ma5_amt)
+        if ths_turnover and ths_turnover.get("predicted"):
+            turnover_info["predicted"] = round(float(ths_turnover["predicted"]), 0)
+        logger.info("全市场成交额汇总完成（%s）：今日 %.0f 亿，昨日 %.0f 亿，5日均量 %.0f 亿", turnover_source, today_amt, prev_amt, ma5_amt)
     elif len(valid_dates) == 1:
         latest_k = valid_dates[-1]
         today_amt = float(turnover_history[latest_k]["total"])
         turnover_info = {
             "date": latest_k,
             "unit": "亿元",
+            "source": turnover_source,
             "today": round(today_amt, 0),
             "prev": None,
             "diff_prev": None,
@@ -436,41 +804,61 @@ def fetch_core_indices_and_turnover(
                 k: v for k, v in turnover_history[latest_k].items() if k in ("沪市", "深市", "北交")
             },
         }
+        if ths_turnover and ths_turnover.get("predicted"):
+            turnover_info["predicted"] = round(float(ths_turnover["predicted"]), 0)
 
     return index_rows, turnover_info, latest_date
 
 
 def fetch_sentiment(trade_date: dt.date, min_delay: float, max_delay: float) -> dict[str, Any]:
-    """抓取涨跌比与短线情绪（乐咕乐股赚钱效应 + 东财涨停/跌停/炸板/昨涨停股池）。"""
+    """抓取涨跌比与短线情绪（同花顺实时涨跌分布优先 -> 乐咕乐股兜底 + 东财涨停/跌停/炸板/昨涨停股池）。"""
     result: dict[str, Any] = {"date": trade_date.isoformat()}
     date_ymd = trade_date.strftime("%Y%m%d")
 
-    legu_fn = _resolve_ak("stock_market_activity_legu")
-    if legu_fn is not None:
-        try:
-            df_legu = _retry(lambda: legu_fn(), desc="赚钱效应(乐咕乐股)")
-            if df_legu is not None and not df_legu.empty and len(df_legu.columns) >= 2:
-                kv = dict(zip(df_legu.iloc[:, 0].astype(str).str.strip(), df_legu.iloc[:, 1]))
-                up = _parse_float_any(kv.get("上涨"))
-                down = _parse_float_any(kv.get("下跌"))
-                flat = _parse_float_any(kv.get("平盘"))
-                if up is not None and down is not None:
-                    result["up"] = int(round(up))
-                    result["down"] = int(round(down))
-                    result["flat"] = int(round(flat)) if flat is not None else 0
-                    total = result["up"] + result["down"] + result["flat"]
-                    if total > 0:
-                        result["up_ratio"] = round(result["up"] / total * 100.0, 2)
-                real_zt = _parse_float_any(kv.get("真实涨停"))
-                real_dt = _parse_float_any(kv.get("真实跌停"))
-                if real_zt is not None:
-                    result["legu_real_zt"] = int(round(real_zt))
-                if real_dt is not None:
-                    result["legu_real_dt"] = int(round(real_dt))
-                logger.info("乐咕乐股赚钱效应获取成功：涨%s 跌%s 平%s", result.get("up"), result.get("down"), result.get("flat"))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("乐咕乐股赚钱效应获取失败：%s", exc)
-        _sleep(min_delay, max_delay)
+    # 优先 1：同花顺实时涨跌分布接口
+    ths_ud = fetch_ths_up_down()
+    if ths_ud:
+        result["up"] = ths_ud["up"]
+        result["down"] = ths_ud["down"]
+        result["flat"] = ths_ud["flat"]
+        if "up_ratio" in ths_ud:
+            result["up_ratio"] = ths_ud["up_ratio"]
+        if "limit_up" in ths_ud:
+            result["ths_limit_up"] = ths_ud["limit_up"]
+        if "limit_down" in ths_ud:
+            result["ths_limit_down"] = ths_ud["limit_down"]
+        result["breadth_source"] = "10jqka"
+    _sleep(min_delay, max_delay)
+
+    # 优先 2（兜底）：若同花顺未返回涨跌家数，则回退到乐咕乐股赚钱效应
+    if "up" not in result:
+        legu_fn = _resolve_ak("stock_market_activity_legu")
+        if legu_fn is not None:
+            try:
+                df_legu = _retry(lambda: legu_fn(), desc="赚钱效应(乐咕乐股)")
+                if df_legu is not None and not df_legu.empty and len(df_legu.columns) >= 2:
+                    kv = dict(zip(df_legu.iloc[:, 0].astype(str).str.strip(), df_legu.iloc[:, 1]))
+                    up = _parse_float_any(kv.get("上涨"))
+                    down = _parse_float_any(kv.get("下跌"))
+                    flat = _parse_float_any(kv.get("平盘"))
+                    if up is not None and down is not None:
+                        result["up"] = int(round(up))
+                        result["down"] = int(round(down))
+                        result["flat"] = int(round(flat)) if flat is not None else 0
+                        total = result["up"] + result["down"] + result["flat"]
+                        if total > 0:
+                            result["up_ratio"] = round(result["up"] / total * 100.0, 2)
+                        result["breadth_source"] = "legulegu"
+                    real_zt = _parse_float_any(kv.get("真实涨停"))
+                    real_dt = _parse_float_any(kv.get("真实跌停"))
+                    if real_zt is not None:
+                        result["legu_real_zt"] = int(round(real_zt))
+                    if real_dt is not None:
+                        result["legu_real_dt"] = int(round(real_dt))
+                    logger.info("乐咕乐股赚钱效应获取成功：涨%s 跌%s 平%s", result.get("up"), result.get("down"), result.get("flat"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("乐咕乐股赚钱效应获取失败：%s", exc)
+            _sleep(min_delay, max_delay)
 
     zt_fn = _resolve_ak("stock_zt_pool_em")
     if zt_fn is not None:
@@ -530,10 +918,16 @@ def fetch_sentiment(trade_date: dt.date, min_delay: float, max_delay: float) -> 
         except Exception as exc:  # noqa: BLE001
             logger.warning("昨日涨停股池获取失败：%s", exc)
 
-    if "zt_non_st" not in result and "legu_real_zt" in result:
-        result["zt_non_st"] = result["legu_real_zt"]
-    if "dt_non_st" not in result and "legu_real_dt" in result:
-        result["dt_non_st"] = result["legu_real_dt"]
+    if "zt_non_st" not in result:
+        if "legu_real_zt" in result:
+            result["zt_non_st"] = result["legu_real_zt"]
+        elif "ths_limit_up" in result:
+            result["zt_non_st"] = result["ths_limit_up"]
+    if "dt_non_st" not in result:
+        if "legu_real_dt" in result:
+            result["dt_non_st"] = result["legu_real_dt"]
+        elif "ths_limit_down" in result:
+            result["dt_non_st"] = result["ths_limit_down"]
 
     zt_n = result.get("zt_non_st")
     zb_n = result.get("zb_count")
@@ -627,6 +1021,42 @@ def fetch_hk_and_southbound(min_delay: float, max_delay: float) -> dict[str, Any
                 logger.warning("沪深港通资金汇总获取失败：%s", exc)
 
     return hk_info
+
+
+def fetch_intraday_pulse(
+    now_cn: dt.datetime,
+    min_delay: float = 1.0,
+    max_delay: float = 2.0,
+) -> dict[str, Any] | None:
+    """盘中轻量脉搏（仅 2 次同花顺请求）：实时涨跌家数 + 沪深京成交额含预测全天。"""
+    pulse: dict[str, Any] = {
+        "captured_at": now_cn.strftime("%Y-%m-%d %H:%M:%S"),
+        "source": "10jqka",
+    }
+    turnover = fetch_ths_turnover()
+    _sleep(min_delay, max_delay)
+    up_down = fetch_ths_up_down()
+
+    if turnover:
+        pulse["turnover_today"] = round(float(turnover["today"]), 0)
+        if turnover.get("predicted") is not None:
+            pulse["turnover_predicted"] = round(float(turnover["predicted"]), 0)
+        if turnover.get("prev") is not None:
+            pulse["turnover_prev"] = round(float(turnover["prev"]), 0)
+        if turnover.get("change_pct") is not None:
+            pulse["turnover_change_pct"] = turnover["change_pct"]
+    if up_down:
+        pulse["up"] = up_down["up"]
+        pulse["down"] = up_down["down"]
+        pulse["flat"] = up_down["flat"]
+        if "up_ratio" in up_down:
+            pulse["up_ratio"] = up_down["up_ratio"]
+        if "limit_up" in up_down:
+            pulse["limit_up"] = up_down["limit_up"]
+        if "limit_down" in up_down:
+            pulse["limit_down"] = up_down["limit_down"]
+
+    return pulse if (turnover or up_down) else None
 
 
 def fetch_market_review(

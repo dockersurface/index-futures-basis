@@ -656,6 +656,7 @@ def _pad_cjk(text: str, width: int) -> str:
 def build_compact_outputs(
     payload: dict[str, Any],
     market_review: dict[str, Any] | None = None,
+    intraday_pulse: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """根据完整 payload 与复盘数据生成极简 latest.json 与 summary.txt，防止网页读取工具截断。"""
     groups = payload.get("groups", [])
@@ -703,6 +704,8 @@ def build_compact_outputs(
         "latest_basis": latest_basis,
         "close_1500_basis_5d": close_1500_basis_5d,
     }
+    if intraday_pulse:
+        latest_json["intraday_pulse"] = intraday_pulse
     if market_review:
         latest_json["market_review"] = market_review
 
@@ -750,8 +753,17 @@ def build_compact_outputs(
     if isinstance(turnover, dict) and turnover.get("today") is not None:
         lines.append("")
         lines.append("[全市场成交额（沪深京三市，单位：亿元）]")
+        pred_v = turnover.get("predicted")
+        today_v = turnover.get("today")
+        pred_seg = (
+            f" | 预测全天: {fmt_int(pred_v)}"
+            if isinstance(pred_v, (int, float))
+            and isinstance(today_v, (int, float))
+            and abs(pred_v - today_v) >= 50
+            else ""
+        )
         lines.append(
-            f"今日成交额: {fmt_int(turnover.get('today'))} | "
+            f"今日成交额: {fmt_int(today_v)}{pred_seg} | "
             f"昨日成交额: {fmt_int(turnover.get('prev'))} | "
             f"较昨日: {fmt_int(turnover.get('diff_prev'), signed=True)} ({fmt_pct(turnover.get('pct_prev'))})"
         )
@@ -824,6 +836,30 @@ def build_compact_outputs(
             f"南向15:00净流入: {sb_str}"
         )
 
+    # 盘中交易时段附加：同花顺实时成交额预测与涨跌家数（不覆盖昨日收盘复盘）
+    if isinstance(intraday_pulse, dict) and any(
+        k in intraday_pulse for k in ("turnover_today", "up")
+    ):
+        lines.append("")
+        lines.append(f"[盘中实时脉搏（同花顺 {intraday_pulse.get('captured_at', '')}）]")
+        if intraday_pulse.get("turnover_today") is not None:
+            lines.append(
+                f"实时成交额: {fmt_int(intraday_pulse.get('turnover_today'))}亿 | "
+                f"预测全天: {fmt_int(intraday_pulse.get('turnover_predicted'))}亿 | "
+                f"昨日同刻/全天: {fmt_int(intraday_pulse.get('turnover_prev'))}亿 ({fmt_pct(intraday_pulse.get('turnover_change_pct'))})"
+            )
+        if intraday_pulse.get("up") is not None:
+            p_ratio = (
+                f"{intraday_pulse['up_ratio']:.2f}%"
+                if isinstance(intraday_pulse.get("up_ratio"), (int, float))
+                else "-"
+            )
+            lines.append(
+                f"实时涨跌: 涨{fmt_int(intraday_pulse.get('up'))} / 跌{fmt_int(intraday_pulse.get('down'))} / "
+                f"平{fmt_int(intraday_pulse.get('flat'))} (上涨占比 {p_ratio}) | "
+                f"涨停:{fmt_int(intraday_pulse.get('limit_up'))} 跌停:{fmt_int(intraday_pulse.get('limit_down'))}"
+            )
+
     summary_txt = "\n".join(lines) + "\n"
     return latest_json, summary_txt
 
@@ -875,7 +911,7 @@ def parse_args() -> argparse.Namespace:
         "--review-mode",
         choices=("auto", "always", "never"),
         default="auto",
-        help="收盘复盘数据采集模式：auto=北京时间 14:58 后自动采集（盘中沿用缓存）；always=强制采集；never=跳过",
+        help="收盘复盘数据采集模式：auto=北京时间 14:58 后自动采集（盘中沿用缓存+同花顺实时脉搏）；always=强制采集；never=跳过",
     )
     return parser.parse_args()
 
@@ -906,6 +942,7 @@ def main() -> int:
 
     latest_json_path = args.output_dir / "latest.json"
     market_review: dict[str, Any] | None = None
+    intraday_pulse: dict[str, Any] | None = None
     should_fetch_review = args.review_mode == "always" or (
         args.review_mode == "auto" and now_cn.time() >= dt.time(14, 58)
     )
@@ -926,8 +963,23 @@ def main() -> int:
             market_review = load_cached_market_review(latest_json_path)
     elif args.review_mode == "auto":
         market_review = load_cached_market_review(latest_json_path)
+        if dt.time(9, 25) <= now_cn.time() < dt.time(14, 58):
+            try:
+                import fetch_market_review as fmr
 
-    latest_json_obj, summary_txt = build_compact_outputs(payload, market_review=market_review)
+                intraday_pulse = fmr.fetch_intraday_pulse(
+                    now_cn=now_cn,
+                    min_delay=args.min_delay,
+                    max_delay=args.max_delay,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("盘中实时脉搏采集异常（已忽略）：%s", exc)
+
+    latest_json_obj, summary_txt = build_compact_outputs(
+        payload,
+        market_review=market_review,
+        intraday_pulse=intraday_pulse,
+    )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     json_path = args.output_dir / "basis.json"
