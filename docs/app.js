@@ -11,6 +11,8 @@
     theme: "light",
     selectedContracts: {}, // { spot_code: Set<string> }
     charts: {}, // { spot_code: echarts.ECharts }
+    dailyChartType: "bar", // 'bar' | 'line'
+    dailyCharts: {}, // { spot_code: echarts.ECharts }
   };
 
   function getPalette() {
@@ -528,11 +530,284 @@
     statsEl.innerHTML = blocks.join("");
   }
 
+  function ensureDailyBuilt() {
+    const grid = document.getElementById("daily-charts-grid");
+    const section = document.getElementById("daily-section");
+    if (!grid || !section) return;
+
+    const groups = STATE.payload?.groups || [];
+    const hasDaily = groups.some((g) => (g.daily_1500?.dates || []).length > 0);
+    if (!hasDaily) {
+      section.classList.add("hidden");
+      return;
+    }
+    section.classList.remove("hidden");
+
+    const allDates = groups[0]?.daily_1500?.dates || [];
+    const subtitle = document.getElementById("daily-subtitle");
+    if (subtitle && allDates.length > 0) {
+      subtitle.textContent = `对比近 ${allDates.length} 个交易日（${allDates[0]} ~ ${allDates[allDates.length - 1]}）每日 15:00 收盘期差（期货 − 现货）`;
+    }
+
+    grid.innerHTML = "";
+    Object.values(STATE.dailyCharts).forEach((ch) => ch.dispose());
+    STATE.dailyCharts = {};
+
+    for (const grp of groups) {
+      const card = document.createElement("article");
+      card.className = "daily-chart-card";
+      card.innerHTML = `
+        <div class="daily-chart-head">
+          <h3>${grp.name}（${grp.prefix}）15:00 期差</h3>
+          <span class="panel-spot-meta">${grp.spot_code}</span>
+        </div>
+        <div class="daily-chart-canvas" id="daily-chart-${grp.spot_code}"></div>
+      `;
+      grid.appendChild(card);
+
+      const el = document.getElementById(`daily-chart-${grp.spot_code}`);
+      STATE.dailyCharts[grp.spot_code] = echarts.init(el, null, { renderer: "canvas" });
+    }
+  }
+
+  function renderDailyGroupChart(grp) {
+    const chart = STATE.dailyCharts[grp.spot_code];
+    const d1500 = grp.daily_1500;
+    if (!chart || !d1500 || !(d1500.dates || []).length) return;
+
+    const palette = getPalette();
+    const dates = d1500.dates;
+    const chartType = STATE.dailyChartType; // 'bar' | 'line'
+
+    const seriesList = grp.contracts.map((contract, idx) => {
+      const color = palette.curves[idx % palette.curves.length];
+      const role = grp.contract_labels?.[contract] || "";
+      const entries = d1500.contracts?.[contract] || [];
+      const byDate = new Map(entries.map((e) => [e.date, e]));
+
+      const data = dates.map((d) => {
+        const item = byDate.get(d);
+        return item ? item.basis : null;
+      });
+
+      const baseSeries = {
+        name: `${contract} (${role})`,
+        type: chartType,
+        data,
+        itemStyle: { color, borderRadius: chartType === "bar" ? [3, 3, 0, 0] : 0 },
+      };
+
+      if (chartType === "bar") {
+        baseSeries.barMaxWidth = 18;
+        baseSeries.barGap = "18%";
+      } else {
+        baseSeries.lineStyle = { width: 2.2, color };
+        baseSeries.symbol = "circle";
+        baseSeries.symbolSize = 6;
+      }
+
+      if (idx === 0 && STATE.showZeroLine) {
+        baseSeries.markLine = {
+          silent: true,
+          symbol: ["none", "none"],
+          animation: false,
+          data: [
+            {
+              yAxis: 0,
+              lineStyle: { color: palette.textMuted, type: "dashed", width: 1.2 },
+              label: { show: false },
+            },
+          ],
+        };
+      }
+      return baseSeries;
+    });
+
+    const option = {
+      animation: false,
+      legend: {
+        top: 0,
+        right: 0,
+        itemWidth: 10,
+        itemHeight: 8,
+        textStyle: {
+          color: palette.textSecondary,
+          fontSize: 11,
+          fontFamily: "JetBrains Mono, Noto Sans SC, monospace",
+        },
+      },
+      grid: {
+        top: 28,
+        right: 12,
+        bottom: 26,
+        left: 46,
+      },
+      tooltip: {
+        trigger: "axis",
+        axisPointer: { type: chartType === "bar" ? "shadow" : "line" },
+        backgroundColor: palette.surface,
+        borderColor: palette.border,
+        borderWidth: 1,
+        textStyle: {
+          color: palette.textPrimary,
+          fontSize: 12,
+          fontFamily: "JetBrains Mono, Noto Sans SC, monospace",
+        },
+        formatter(params) {
+          if (!Array.isArray(params) || params.length === 0) return "";
+          const dStr = dates[params[0].dataIndex];
+          const spotClose = d1500.spot?.[dStr];
+          const rows = params.map((p) => {
+            const contract = p.seriesName.split(" ")[0];
+            const entry = (d1500.contracts?.[contract] || []).find((e) => e.date === dStr);
+            const bVal = p.value;
+            const cColor = bVal >= 0 ? palette.pos : palette.neg;
+            const chgText =
+              entry && entry.change !== null && entry.change !== undefined
+                ? ` (较前日 ${formatSigned(entry.change)})`
+                : "";
+            return `
+              <div style="display:flex;justify-content:space-between;gap:12px;margin-top:3px;">
+                <span>${p.marker}${p.seriesName}</span>
+                <span><strong style="color:${cColor}">${formatSigned(bVal)}</strong><span style="opacity:0.75;font-size:11px;">${chgText}</span></span>
+              </div>
+            `;
+          });
+          const spotMeta =
+            spotClose != null
+              ? `<span style="opacity:0.75;margin-left:10px;">现货 ${Number(spotClose).toFixed(2)}</span>`
+              : "";
+          return `
+            <div style="min-width:225px;">
+              <div style="font-weight:600;padding-bottom:4px;margin-bottom:4px;border-bottom:1px solid ${palette.border};">
+                ${dStr} 15:00${spotMeta}
+              </div>
+              ${rows.join("")}
+            </div>
+          `;
+        },
+      },
+      xAxis: {
+        type: "category",
+        data: dates.map((d) => d.slice(5)),
+        axisLine: { lineStyle: { color: palette.border } },
+        axisTick: { show: false },
+        axisLabel: {
+          color: palette.textMuted,
+          fontSize: 11,
+          fontFamily: "JetBrains Mono, monospace",
+        },
+      },
+      yAxis: {
+        type: "value",
+        scale: chartType === "line",
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: { lineStyle: { color: palette.border, type: "dashed" } },
+        axisLabel: {
+          color: palette.textMuted,
+          fontSize: 11,
+          fontFamily: "JetBrains Mono, monospace",
+          formatter: (v) => (v > 0 ? `+${v}` : `${v}`),
+        },
+      },
+      series: seriesList,
+    };
+
+    chart.setOption(option, true);
+  }
+
+  function renderDailyTable() {
+    const table = document.getElementById("daily-table");
+    if (!table) return;
+
+    const groups = STATE.payload?.groups || [];
+    const dateSet = new Set();
+    for (const g of groups) {
+      for (const d of g.daily_1500?.dates || []) dateSet.add(d);
+    }
+    const dates = Array.from(dateSet).sort();
+    if (dates.length === 0) {
+      table.innerHTML = "";
+      return;
+    }
+
+    const headCols = dates.map((d) => `<th class="mono">${d.slice(5)} 15:00</th>`).join("");
+    let bodyHtml = "";
+
+    for (const grp of groups) {
+      const d1500 = grp.daily_1500 || {};
+      grp.contracts.forEach((contract, idx) => {
+        const entries = d1500.contracts?.[contract] || [];
+        const byDate = new Map(entries.map((e) => [e.date, e]));
+        const role = grp.contract_labels?.[contract] || "";
+
+        const cells = dates
+          .map((d) => {
+            const item = byDate.get(d);
+            if (!item) return `<td class="mono">-</td>`;
+            const chgStr =
+              item.change !== null && item.change !== undefined
+                ? `<span class="cell-sub">${formatSigned(item.change)}</span>`
+                : `<span class="cell-sub">—</span>`;
+            return `
+              <td>
+                <span class="cell-main ${valueClass(item.basis)}">${formatSigned(item.basis)}</span>
+                ${chgStr}
+              </td>
+            `;
+          })
+          .join("");
+
+        let fiveDayDeltaHtml = `<td class="mono">-</td>`;
+        if (entries.length >= 2) {
+          const d5 = entries[entries.length - 1].basis - entries[0].basis;
+          fiveDayDeltaHtml = `<td class="cell-main ${valueClass(d5)}">${formatSigned(d5)}</td>`;
+        }
+
+        const indexCell =
+          idx === 0
+            ? `<strong>${grp.name}</strong> <span class="mono" style="color:var(--text-muted)">${grp.prefix}</span>`
+            : "";
+
+        bodyHtml += `
+          <tr class="${idx === 0 ? "group-start" : ""}">
+            <td>${indexCell}</td>
+            <td class="mono">${contract} <span style="font-family:var(--font-sans);font-size:11px;color:var(--text-muted)">${role}</span></td>
+            ${cells}
+            ${fiveDayDeltaHtml}
+          </tr>
+        `;
+      });
+    }
+
+    table.innerHTML = `
+      <thead>
+        <tr>
+          <th>指数</th>
+          <th>合约</th>
+          ${headCols}
+          <th>5 日变动</th>
+        </tr>
+      </thead>
+      <tbody>${bodyHtml}</tbody>
+    `;
+  }
+
+  function renderAllDailyCharts() {
+    if (!STATE.payload) return;
+    for (const grp of STATE.payload.groups || []) {
+      renderDailyGroupChart(grp);
+    }
+    renderDailyTable();
+  }
+
   function renderAllCharts() {
     if (!STATE.payload) return;
     for (const grp of STATE.payload.groups || []) {
       renderGroupChart(grp);
     }
+    renderAllDailyCharts();
   }
 
   function updateChipDots() {
@@ -589,6 +864,11 @@
       renderAllCharts();
     });
 
+    bindSegmented("ctrl-daily-type", (val) => {
+      STATE.dailyChartType = val;
+      renderAllDailyCharts();
+    });
+
     document.getElementById("ctrl-zero-line")?.addEventListener("change", (e) => {
       STATE.showZeroLine = e.target.checked;
       renderAllCharts();
@@ -607,6 +887,7 @@
       e.currentTarget.textContent = STATE.singleColumn ? "双列视图" : "单列视图";
       setTimeout(() => {
         Object.values(STATE.charts).forEach((ch) => ch.resize());
+        Object.values(STATE.dailyCharts).forEach((ch) => ch.resize());
       }, 60);
     });
 
@@ -620,6 +901,7 @@
 
     window.addEventListener("resize", () => {
       Object.values(STATE.charts).forEach((ch) => ch.resize());
+      Object.values(STATE.dailyCharts).forEach((ch) => ch.resize());
     });
   }
 
@@ -649,6 +931,7 @@
       renderHeader();
       renderOverview();
       ensurePanelsBuilt();
+      ensureDailyBuilt();
       renderAllCharts();
     } catch (err) {
       errEl.textContent = `数据加载失败：${err.message}。如果是本地直接双击打开 HTML，请通过本地 HTTP 服务或 GitHub Pages 访问。`;

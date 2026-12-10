@@ -84,10 +84,18 @@ def trading_minutes_for_day(day: dt.date) -> list[dt.datetime]:
 def generate(output_dir: Path) -> None:
     rng = random.Random(20261210)
     days = [dt.date(2026, 12, 9), dt.date(2026, 12, 10)]
+    five_days = [
+        dt.date(2026, 12, 4),
+        dt.date(2026, 12, 7),
+        dt.date(2026, 12, 8),
+        dt.date(2026, 12, 9),
+        dt.date(2026, 12, 10),
+    ]
     all_times = [t for d in days for t in trading_minutes_for_day(d)]
 
     groups = []
     csv_rows = []
+    daily_csv_rows = []
 
     for g_idx, spec in enumerate(INDEX_SPECS):
         spot_price = spec["base_spot"]
@@ -97,7 +105,19 @@ def generate(output_dir: Path) -> None:
             spot_price += rng.gauss(0.0, spec["spot_vol"]) + wave * 0.15
             spot_path.append(round(spot_price, 2))
 
+        # 从两日 1 分钟路径中提取 12-09 和 12-10 的 15:00 现货收盘价
+        spot_1500_by_date: dict[str, float] = {
+            "2026-12-09": spot_path[239],
+            "2026-12-10": spot_path[479],
+        }
+        # 向前推演前 3 个交易日 15:00 现货收盘价
+        prev_sp = spot_path[0]
+        for prev_d in reversed(five_days[:3]):
+            prev_sp = round(prev_sp - rng.gauss(0.0, spec["spot_vol"] * 12.0), 2)
+            spot_1500_by_date[prev_d.isoformat()] = prev_sp
+
         series_map = {}
+        daily_contracts: dict[str, list[dict[str, object]]] = {}
         contract_names = [c[0] for c in spec["contracts"]]
         contract_labels = {c[0]: c[1] for c in spec["contracts"]}
 
@@ -106,7 +126,6 @@ def generate(output_dir: Path) -> None:
             points = []
             basis_vals = []
             for i, ts in enumerate(all_times):
-                # 均值回归 + 温和日内周期波动 + 随机扰动
                 regime = math.sin(i / 65.0 + c_idx * 0.9 + g_idx * 0.5) * (basis_vol * 0.85)
                 target = mean_basis + regime + (basis_vol * 0.45 if i >= 240 else -basis_vol * 0.25)
                 basis += 0.08 * (target - basis) + rng.gauss(0.0, basis_vol * 0.22)
@@ -144,6 +163,50 @@ def generate(output_dir: Path) -> None:
                 "points": points,
             }
 
+            # 构造前 5 天 15:00 收盘期差（最后两天与分钟级 15:00 完全一致）
+            basis_by_date: dict[str, float] = {
+                "2026-12-09": points[239][3],
+                "2026-12-10": points[479][3],
+            }
+            cur_b = points[239][3]
+            for prev_d in reversed(five_days[:3]):
+                cur_b = round(cur_b + 0.35 * (mean_basis - cur_b) + rng.gauss(0.0, basis_vol * 0.85), 2)
+                basis_by_date[prev_d.isoformat()] = cur_b
+
+            rows_1500 = []
+            prev_b = None
+            for d in five_days:
+                d_str = d.isoformat()
+                sp_d = spot_1500_by_date[d_str]
+                bs_d = basis_by_date[d_str]
+                ft_d = round(sp_d + bs_d, 2)
+                chg = round(bs_d - prev_b, 2) if prev_b is not None else None
+                prev_b = bs_d
+                rows_1500.append(
+                    {
+                        "date": d_str,
+                        "spot": sp_d,
+                        "futures": ft_d,
+                        "basis": bs_d,
+                        "change": chg,
+                    }
+                )
+                daily_csv_rows.append(
+                    {
+                        "date": d_str,
+                        "time": "15:00",
+                        "spot_code": spec["spot_code"],
+                        "index_name": spec["name"],
+                        "contract": contract,
+                        "role": role,
+                        "spot_close": sp_d,
+                        "futures_close": ft_d,
+                        "basis": bs_d,
+                        "basis_change": chg,
+                    }
+                )
+            daily_contracts[contract] = rows_1500
+
         groups.append(
             {
                 "spot_code": spec["spot_code"],
@@ -154,16 +217,22 @@ def generate(output_dir: Path) -> None:
                 "latest_spot": spot_path[-1],
                 "latest_time": all_times[-1].strftime("%Y-%m-%d %H:%M"),
                 "series": series_map,
+                "daily_1500": {
+                    "dates": [d.isoformat() for d in five_days],
+                    "spot": {d.isoformat(): spot_1500_by_date[d.isoformat()] for d in five_days},
+                    "contracts": daily_contracts,
+                },
             }
         )
 
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "is_sample": True,
         "updated_at": "2026-12-10 15:15:00",
         "timezone": "Asia/Shanghai",
         "input_month": 2612,
         "trading_dates": [d.isoformat() for d in days],
+        "daily_compare_days": 5,
         "default_params": {
             "rolling_window": 3,
             "resample_minutes": 5,
@@ -196,7 +265,30 @@ def generate(output_dir: Path) -> None:
         writer.writeheader()
         writer.writerows(csv_rows)
 
-    print(f"Generated sample data: {json_path} ({json_path.stat().st_size / 1024:.1f} KB), {csv_path} ({len(csv_rows)} rows)")
+    daily_csv_path = output_dir / "basis_daily_1500.csv"
+    with daily_csv_path.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "date",
+                "time",
+                "spot_code",
+                "index_name",
+                "contract",
+                "role",
+                "spot_close",
+                "futures_close",
+                "basis",
+                "basis_change",
+            ],
+        )
+        writer.writeheader()
+        writer.writerows(daily_csv_rows)
+
+    print(
+        f"Generated sample data: {json_path} ({json_path.stat().st_size / 1024:.1f} KB), "
+        f"{csv_path} ({len(csv_rows)} rows), {daily_csv_path} ({len(daily_csv_rows)} rows)"
+    )
 
 
 if __name__ == "__main__":

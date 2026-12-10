@@ -228,12 +228,109 @@ def fetch_spot_minute(spot_code: str, last_two_dates: list[dt.date]) -> pd.Serie
     return None
 
 
+DAILY_COMPARE_DAYS = 5
+
+
+def extract_minute_1500(series: pd.Series | None) -> dict[dt.date, float]:
+    """从 1 分钟序列中提取每个交易日 15:00（14:55~15:00 最后一根）收盘价。"""
+    if series is None or series.empty:
+        return {}
+    result: dict[dt.date, float] = {}
+    for trade_date, group in series.groupby(series.index.date):
+        near_close = group[
+            (group.index.time >= dt.time(14, 55)) & (group.index.time <= dt.time(15, 0))
+        ]
+        if not near_close.empty:
+            result[trade_date] = round(float(near_close.iloc[-1]), 2)
+    return result
+
+
+def fetch_futures_daily_close(contract: str) -> dict[dt.date, float]:
+    """当 1 分钟行情不足 5 个交易日时，拉取新浪期货日线收盘价（中金所股指期货 15:00 收盘）。"""
+    try:
+        df = retry_call(
+            lambda: ak.futures_zh_daily_sina(symbol=contract),
+            desc=f"期货日线 {contract}",
+            retries=2,
+            base_delay=2.0,
+        )
+    except Exception:  # noqa: BLE001
+        return {}
+
+    if df is None or df.empty or "date" not in df.columns or "close" not in df.columns:
+        return {}
+
+    sub = df.tail(15)
+    dates = pd.to_datetime(sub["date"], errors="coerce")
+    closes = pd.to_numeric(sub["close"], errors="coerce")
+    result: dict[dt.date, float] = {}
+    for d, c in zip(dates, closes):
+        if pd.notna(d) and pd.notna(c):
+            result[d.date()] = round(float(c), 2)
+    return result
+
+
+def fetch_spot_daily_close(spot_code: str, now_cn: dt.datetime) -> dict[dt.date, float]:
+    """拉取现货指数近 25 个自然日的日线收盘价（15:00 收盘），优先东财、回退新浪。"""
+    start_ymd = (now_cn.date() - dt.timedelta(days=25)).strftime("%Y%m%d")
+    end_ymd = now_cn.date().strftime("%Y%m%d")
+
+    # 1. 主接口：东方财富日线
+    try:
+        df = retry_call(
+            lambda: ak.index_zh_a_hist(
+                symbol=spot_code, period="daily", start_date=start_ymd, end_date=end_ymd
+            ),
+            desc=f"现货日线(东财) {spot_code}",
+            retries=2,
+            base_delay=2.0,
+        )
+        if df is not None and not df.empty and "日期" in df.columns and "收盘" in df.columns:
+            dates = pd.to_datetime(df["日期"], errors="coerce")
+            closes = pd.to_numeric(df["收盘"], errors="coerce")
+            result = {
+                d.date(): round(float(c), 2)
+                for d, c in zip(dates, closes)
+                if pd.notna(d) and pd.notna(c)
+            }
+            if result:
+                return result
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("现货日线(东财) %s 获取失败，尝试新浪日线回退：%s", spot_code, exc)
+
+    # 2. 回退接口：新浪指数日线
+    sina_symbol = SINA_SPOT_SYMBOL_MAP.get(spot_code)
+    if not sina_symbol:
+        return {}
+
+    try:
+        df_fb = retry_call(
+            lambda: ak.stock_zh_index_daily(symbol=sina_symbol),
+            desc=f"现货日线(新浪回退) {sina_symbol}",
+            retries=2,
+            base_delay=2.0,
+        )
+        if df_fb is not None and not df_fb.empty and "date" in df_fb.columns and "close" in df_fb.columns:
+            sub = df_fb.tail(15)
+            dates = pd.to_datetime(sub["date"], errors="coerce")
+            closes = pd.to_numeric(sub["close"], errors="coerce")
+            return {
+                d.date(): round(float(c), 2)
+                for d, c in zip(dates, closes)
+                if pd.notna(d) and pd.notna(c)
+            }
+    except Exception as exc:  # noqa: BLE001
+        logger.error("现货日线(新浪回退) %s 也失败：%s", sina_symbol, exc)
+
+    return {}
+
+
 def build_payload(
     input_month: int,
     now_cn: dt.datetime,
     min_delay: float = DEFAULT_MIN_DELAY,
     max_delay: float = DEFAULT_MAX_DELAY,
-) -> tuple[dict[str, Any], pd.DataFrame]:
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame]:
     """执行完整抓取流程，返回 JSON payload 与扁平 CSV DataFrame。"""
     futures_dict = update_futures_contracts(input_month)
     logger.info(
@@ -288,9 +385,40 @@ def build_payload(
     if not spot_data:
         raise RuntimeError("未能获取到任何现货指数数据，终止更新以保护已有数据。")
 
+    # 3.5 构建近 5 个交易日 15:00 收盘价（优先复用已抓取的 1 分钟 15:00 点，不足 5 天时补拉日线）
+    is_after_close = now_cn.time() >= dt.time(15, 0)
+
+    def filter_eligible_dates(price_map: dict[dt.date, float], minute_map: dict[dt.date, float]) -> dict[dt.date, float]:
+        merged = {
+            d: v
+            for d, v in price_map.items()
+            if d < now_cn.date() or (d == now_cn.date() and is_after_close)
+        }
+        # 1 分钟里真实存在的 15:00 收盘点优先级最高（例如刚过 15:00 日线尚未刷新时）
+        merged.update(minute_map)
+        return merged
+
+    futures_1500_map: dict[str, dict[dt.date, float]] = {}
+    for contract in all_contracts:
+        min_1500 = extract_minute_1500(raw_futures.get(contract))
+        daily_map: dict[dt.date, float] = {}
+        # 若 1 分钟数据不足 5+1 个交易日（多留 1 天算第 1 天的较前日变化），补拉新浪期货日线
+        if len(min_1500) < DAILY_COMPARE_DAYS + 1:
+            polite_sleep(min_delay, max_delay)
+            daily_map = fetch_futures_daily_close(contract)
+        futures_1500_map[contract] = filter_eligible_dates(daily_map, min_1500)
+
+    spot_1500_map: dict[str, dict[dt.date, float]] = {}
+    for spot_code in spot_codes:
+        min_1500 = extract_minute_1500(spot_data.get(spot_code))
+        polite_sleep(min_delay, max_delay)
+        daily_map = fetch_spot_daily_close(spot_code, now_cn)
+        spot_1500_map[spot_code] = filter_eligible_dates(daily_map, min_1500)
+
     # 4. 对齐并计算每组期差（futures - spot）
     groups_payload: list[dict[str, Any]] = []
     csv_rows: list[dict[str, Any]] = []
+    daily_csv_rows: list[dict[str, Any]] = []
     total_points = 0
 
     for spot_code, contracts in futures_dict.items():
@@ -360,6 +488,71 @@ def build_payload(
                     }
                 )
 
+        # 构造该指数近 5 个交易日 15:00 收盘期差对比
+        spot_daily = spot_1500_map.get(spot_code, {})
+        common_dates_set: set[dt.date] = set()
+        for contract in contracts:
+            common_dates_set.update(spot_daily.keys() & futures_1500_map.get(contract, {}).keys())
+        sorted_all_dates = sorted(common_dates_set)
+        compare_dates = sorted_all_dates[-DAILY_COMPARE_DAYS:]
+        prev_day_before_window = (
+            sorted_all_dates[-DAILY_COMPARE_DAYS - 1]
+            if len(sorted_all_dates) > DAILY_COMPARE_DAYS
+            else None
+        )
+
+        daily_contracts_payload: dict[str, list[dict[str, Any]]] = {}
+        for contract in contracts:
+            fut_daily = futures_1500_map.get(contract, {})
+            prev_basis: float | None = None
+            if (
+                prev_day_before_window is not None
+                and prev_day_before_window in spot_daily
+                and prev_day_before_window in fut_daily
+            ):
+                prev_basis = round(fut_daily[prev_day_before_window] - spot_daily[prev_day_before_window], 2)
+
+            rows_1500: list[dict[str, Any]] = []
+            for d in compare_dates:
+                if d not in spot_daily or d not in fut_daily:
+                    continue
+                sp = spot_daily[d]
+                ft = fut_daily[d]
+                bs = round(ft - sp, 2)
+                chg = round(bs - prev_basis, 2) if prev_basis is not None else None
+                prev_basis = bs
+                d_str = d.isoformat()
+                rows_1500.append(
+                    {
+                        "date": d_str,
+                        "spot": sp,
+                        "futures": ft,
+                        "basis": bs,
+                        "change": chg,
+                    }
+                )
+                daily_csv_rows.append(
+                    {
+                        "date": d_str,
+                        "time": "15:00",
+                        "spot_code": spot_code,
+                        "index_name": INDEX_NAME_MAP[spot_code],
+                        "contract": contract,
+                        "role": contract_labels[contract],
+                        "spot_close": sp,
+                        "futures_close": ft,
+                        "basis": bs,
+                        "basis_change": chg,
+                    }
+                )
+            daily_contracts_payload[contract] = rows_1500
+
+        daily_1500 = {
+            "dates": [d.isoformat() for d in compare_dates],
+            "spot": {d.isoformat(): spot_daily[d] for d in compare_dates if d in spot_daily},
+            "contracts": daily_contracts_payload,
+        }
+
         groups_payload.append(
             {
                 "spot_code": spot_code,
@@ -370,6 +563,7 @@ def build_payload(
                 "latest_spot": latest_spot,
                 "latest_time": latest_time,
                 "series": series_map,
+                "daily_1500": daily_1500,
             }
         )
 
@@ -377,12 +571,13 @@ def build_payload(
         raise RuntimeError("现货与期货时间序列对齐后数据点为 0，终止写入。")
 
     payload: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "is_sample": False,
         "updated_at": now_cn.strftime("%Y-%m-%d %H:%M:%S"),
         "timezone": "Asia/Shanghai",
         "input_month": input_month,
         "trading_dates": [d.isoformat() for d in last_two_dates],
+        "daily_compare_days": DAILY_COMPARE_DAYS,
         "default_params": {
             "rolling_window": 3,
             "resample_minutes": 5,
@@ -390,7 +585,8 @@ def build_payload(
         "groups": groups_payload,
     }
     csv_df = pd.DataFrame(csv_rows)
-    return payload, csv_df
+    daily_csv_df = pd.DataFrame(daily_csv_rows)
+    return payload, csv_df, daily_csv_df
 
 
 def parse_args() -> argparse.Namespace:
@@ -441,7 +637,7 @@ def main() -> int:
         input_month = resolve_input_month(now_cn, auto_roll=not args.no_auto_roll)
 
     try:
-        payload, csv_df = build_payload(
+        payload, csv_df, daily_csv_df = build_payload(
             input_month=input_month,
             now_cn=now_cn,
             min_delay=args.min_delay,
@@ -454,6 +650,7 @@ def main() -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     json_path = args.output_dir / "basis.json"
     csv_path = args.output_dir / "basis_latest.csv"
+    daily_csv_path = args.output_dir / "basis_daily_1500.csv"
 
     # 原子写入，避免异常中断留下半截文件
     tmp_json = json_path.with_suffix(".json.tmp")
@@ -467,7 +664,19 @@ def main() -> int:
     csv_df.to_csv(tmp_csv, index=False, encoding="utf-8-sig")
     tmp_csv.replace(csv_path)
 
-    logger.info("已写入 %s (%.1f KB) 和 %s (%d 行)", json_path, json_path.stat().st_size / 1024, csv_path, len(csv_df))
+    tmp_daily_csv = daily_csv_path.with_suffix(".csv.tmp")
+    daily_csv_df.to_csv(tmp_daily_csv, index=False, encoding="utf-8-sig")
+    tmp_daily_csv.replace(daily_csv_path)
+
+    logger.info(
+        "已写入 %s (%.1f KB)、%s (%d 行) 和 %s (%d 行)",
+        json_path,
+        json_path.stat().st_size / 1024,
+        csv_path,
+        len(csv_df),
+        daily_csv_path,
+        len(daily_csv_df),
+    )
     return 0
 
 

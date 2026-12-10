@@ -38,7 +38,7 @@ def fetch_live_payload(month_override: str) -> dict[str, Any]:
 
     now_cn = dt.datetime.now(CN_TZ)
     input_month = int(month_override) if month_override.strip() else resolve_input_month(now_cn)
-    payload, _ = build_payload(input_month=input_month, now_cn=now_cn)
+    payload, _, _ = build_payload(input_month=input_month, now_cn=now_cn)
     return payload
 
 
@@ -69,6 +69,83 @@ def build_resampled_series(
     sampled = df[["期差", "现货", "期货"]].resample(rule).first().dropna().reset_index()
     sampled["期差"] = sampled["期差"].round(2)
     return sampled
+
+
+def render_daily_1500_section(groups: list[dict[str, Any]], show_zero_line: bool) -> None:
+    st.divider()
+    st.header("近 5 个交易日 15:00 收盘期差对比")
+
+    table_rows = []
+    cols = st.columns(2)
+    for idx, grp in enumerate(groups):
+        d1500 = grp.get("daily_1500") or {}
+        dates = d1500.get("dates") or []
+        contracts_map = d1500.get("contracts") or {}
+        if not dates:
+            continue
+
+        chart_rows = []
+        for contract in grp.get("contracts", []):
+            role = grp.get("contract_labels", {}).get(contract, "")
+            entries = contracts_map.get(contract) or []
+            row_dict: dict[str, Any] = {
+                "指数": f"{grp['name']} ({grp['prefix']})",
+                "合约": f"{contract} ({role})",
+            }
+            by_date = {item["date"]: item for item in entries}
+            for d in dates:
+                item = by_date.get(d)
+                if item:
+                    row_dict[d[5:]] = f"{item['basis']:+.2f}"
+                    chart_rows.append(
+                        {
+                            "日期": d[5:],
+                            "合约": f"{contract} ({role})",
+                            "期差": item["basis"],
+                            "期货15:00": item["futures"],
+                            "现货15:00": item["spot"],
+                        }
+                    )
+                else:
+                    row_dict[d[5:]] = "-"
+            if len(entries) >= 2:
+                delta_5d = entries[-1]["basis"] - entries[0]["basis"]
+                row_dict["5日变动"] = f"{delta_5d:+.2f}"
+            else:
+                row_dict["5日变动"] = "-"
+            table_rows.append(row_dict)
+
+        with cols[idx % 2]:
+            st.subheader(f"{grp['name']}（{grp['prefix']}）15:00 对比")
+            if chart_rows:
+                df_c = pd.DataFrame(chart_rows)
+                bar = (
+                    alt.Chart(df_c)
+                    .mark_bar(cornerRadiusTopLeft=2, cornerRadiusTopRight=2)
+                    .encode(
+                        x=alt.X("日期:N", title=None, sort=None),
+                        xOffset=alt.XOffset("合约:N"),
+                        y=alt.Y("期差:Q", title="15:00 期差"),
+                        color=alt.Color("合约:N", title="合约"),
+                        tooltip=[
+                            alt.Tooltip("日期:N", title="日期"),
+                            alt.Tooltip("合约:N", title="合约"),
+                            alt.Tooltip("期差:Q", title="15:00期差", format="+.2f"),
+                            alt.Tooltip("期货15:00:Q", title="期货15:00", format=".2f"),
+                            alt.Tooltip("现货15:00:Q", title="现货15:00", format=".2f"),
+                        ],
+                    )
+                    .properties(height=230)
+                )
+                if show_zero_line:
+                    zero_rule = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(
+                        color="#888888", strokeDash=[4, 4]
+                    ).encode(y="y:Q")
+                    bar = zero_rule + bar
+                st.altair_chart(bar, use_container_width=True)
+
+    if table_rows:
+        st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
 
 
 def main() -> None:
@@ -188,6 +265,8 @@ def main() -> None:
             chart = base
 
         st.altair_chart(chart, use_container_width=True)
+
+    render_daily_1500_section(groups, show_zero_line)
 
 
 if __name__ == "__main__":

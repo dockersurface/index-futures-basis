@@ -87,6 +87,36 @@
       <!-- 由 app.js 动态渲染 4 个期差折线图面板 -->
     </main>
 
+    <section class="daily-section" id="daily-section" aria-label="近 5 个交易日 15:00 收盘期差对比">
+      <div class="daily-header">
+        <div>
+          <h2 class="section-title">近 5 个交易日 15:00 收盘期差对比</h2>
+          <p class="section-subtitle" id="daily-subtitle">仅对比每日 15:00 收盘时刻的期货与现货期差（剔除盘中波动）</p>
+        </div>
+        <div class="daily-actions">
+          <div class="segmented" id="ctrl-daily-type" role="group" aria-label="5日对比图表类型">
+            <button type="button" data-value="bar" class="active">分组柱图</button>
+            <button type="button" data-value="line">趋势折线</button>
+          </div>
+          <a class="btn btn-subtle" href="data/basis_daily_1500.csv" download="index_futures_basis_1500_5d.csv">
+            导出 5 日 CSV
+          </a>
+        </div>
+      </div>
+
+      <div class="daily-charts-grid" id="daily-charts-grid">
+        <!-- 由 app.js 动态渲染 4 个指数的 5 日 15:00 对比图 -->
+      </div>
+
+      <div class="daily-table-card">
+        <div class="daily-table-wrap">
+          <table class="daily-table" id="daily-table">
+            <!-- 由 app.js 动态渲染 5 日 15:00 对比汇总表 -->
+          </table>
+        </div>
+      </div>
+    </section>
+
     <footer class="page-footer">
       <p>
         期差定义：<code>期货价格 − 现货指数</code>（<span class="val-pos">正值 = 升水</span>，<span class="val-neg">负值 = 贴水</span>）。
