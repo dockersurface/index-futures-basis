@@ -19,7 +19,27 @@
 4. **手动触发首次采集与发布**：
    - 打开仓库的 `Actions` 标签页 → 选择 **`Fetch Basis Data & Deploy Pages`**
    - 点击 **`Run workflow`**
-   - 运行完成后即可访问：`https://<你的用户名>.github.io/index-futures-basis/`
+   - 运行完成后即可访问：`https://dockersurface.github.io/index-futures-basis/`
+
+---
+
+## 原始数据链接接口（支持跨域 `GET` 直调）
+
+每次 GitHub Actions 抓取完成后，以下静态数据接口会同步更新（GitHub Pages 原生支持 `CORS`，可直接被前端页面、Python、Excel / PowerQuery 或任意客户端拉取）：
+
+| 数据类型 | GitHub Pages 接口（推荐，支持 CORS） | GitHub Raw 直链 |
+| --- | --- | --- |
+| **完整绘图原始 JSON**（两日 1 分钟 + 近 5 日 15:00） | `https://dockersurface.github.io/index-futures-basis/data/basis.json` | `https://raw.githubusercontent.com/dockersurface/index-futures-basis/main/docs/data/basis.json` |
+| **两日 1 分钟原始对齐 CSV** | `https://dockersurface.github.io/index-futures-basis/data/basis_latest.csv` | `https://raw.githubusercontent.com/dockersurface/index-futures-basis/main/docs/data/basis_latest.csv` |
+| **近 5 日 15:00 收盘期差 CSV** | `https://dockersurface.github.io/index-futures-basis/data/basis_daily_1500.csv` | `https://raw.githubusercontent.com/dockersurface/index-futures-basis/main/docs/data/basis_daily_1500.csv` |
+
+### `basis.json` 核心字段说明
+
+- `updated_at`：最新抓取时间（北京时间 `Asia/Shanghai`）
+- `trading_dates`：盘中两日交易日期列表
+- `groups[]`：四大指数（`000016` 上证50、`000300` 沪深300、`000905` 中证500、`000852` 中证1000）
+  - `series[合约代码].points`：`[[时间, 现货收盘价, 期货收盘价, 原始期差], ...]`（1 分钟级对齐数组）
+  - `daily_1500`：近 5 个交易日 `15:00` 收盘价、期差及较前日变动
 
 ---
 
