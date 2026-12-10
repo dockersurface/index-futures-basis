@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>股指期货期差监控 · IH / IF / IC / IM</title>
-  <meta name="description" content="A 股四大股指期货（上证50 IH、沪深300 IF、中证500 IC、中证1000 IM）当月/次月/季月合约分钟级升贴水期差监控面板，GitHub Actions 定时自动采集更新。" />
+  <title>股指期差监控 · IH / IF / IC / IM</title>
+  <meta name="description" content="A 股四大股指期货（上证50 IH、沪深300 IF、中证500 IC、中证1000 IM）分钟级期差走势与近 5 个交易日 15:00 收盘对比。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -13,116 +13,136 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <div class="page-shell">
+  <div class="shell">
+    <!-- 顶部极简导航栏 -->
     <header class="topbar">
-      <div class="topbar-title-group">
-        <h1>股指期货期差监控</h1>
-        <p class="subtitle" id="meta-summary">正在加载最新期差数据…</p>
+      <div class="brand">
+        <h1>股指期差</h1>
+        <span id="meta-time" class="meta-time mono">加载中…</span>
+        <span id="sample-tag" class="sample-tag hidden" title="尚未运行 GitHub Actions 抓取真实行情，当前为占位示例">示例数据</span>
       </div>
-      <div class="topbar-actions">
-        <a id="btn-download-csv" class="btn btn-ghost" href="data/basis_latest.csv" download="index_futures_basis.csv" title="下载 1 分钟原始对齐数据 CSV">
-          导出 CSV
-        </a>
-        <button id="btn-layout" class="btn btn-ghost" type="button" title="切换单列/双列图表排版">
-          单列视图
-        </button>
-        <button id="btn-theme" class="btn btn-ghost" type="button" title="切换浅色/深色主题">
-          深色模式
-        </button>
-        <button id="btn-refresh" class="btn btn-primary" type="button" title="重新拉取最新 JSON 数据">
-          刷新数据
-        </button>
+
+      <nav class="main-tabs" id="main-tabs" aria-label="主视图切换">
+        <button type="button" data-tab="intraday" class="active">盘中走势</button>
+        <button type="button" data-tab="daily">5日 15:00 对比</button>
+      </nav>
+
+      <div class="top-actions">
+        <a id="btn-csv" class="icon-btn" href="data/basis_latest.csv" download="index_futures_basis.csv">导出 CSV</a>
+        <button id="btn-refresh" class="icon-btn" type="button">刷新</button>
+        <button id="btn-theme" class="icon-btn" type="button">深色</button>
       </div>
     </header>
 
-    <div id="sample-banner" class="notice-banner hidden" role="status">
-      <strong>当前为初始示例数据：</strong>
-      仓库尚未执行首次真实行情采集。请在 GitHub 仓库的 <code>Actions → Fetch Basis Data &amp; Deploy Pages</code> 点击 <code>Run workflow</code> 手动运行一次，或等待下一个交易日定时任务自动覆盖。
-    </div>
-
     <div id="error-banner" class="error-banner hidden" role="alert"></div>
 
-    <section class="overview-strip" id="overview-strip" aria-label="四大指数期差概览">
-      <!-- 由 app.js 动态渲染 4 个指数概览卡 -->
-    </section>
-
-    <section class="controls-bar" aria-label="图表计算与筛选参数">
-      <div class="control-group">
-        <span class="control-label">滚动平滑</span>
-        <div class="segmented" id="ctrl-rolling" role="group" aria-label="滚动平滑窗口">
-          <button type="button" data-value="1">原始</button>
-          <button type="button" data-value="3" class="active">3 分钟</button>
-          <button type="button" data-value="5">5 分钟</button>
-          <button type="button" data-value="10">10 分钟</button>
+    <!-- 视图一：盘中走势 -->
+    <section id="view-intraday" class="view-section">
+      <!-- 指数切换条 + 模式切换 -->
+      <div class="index-bar-wrap">
+        <div id="index-tabs" class="index-tabs" role="tablist" aria-label="选择股指品种"></div>
+        <div class="view-mode-wrap">
+          <button id="btn-grid-mode" class="mode-toggle" type="button" title="在单指数聚焦与四图同屏之间切换">
+            四图同屏
+          </button>
         </div>
       </div>
 
-      <div class="control-group">
-        <span class="control-label">抽样频率</span>
-        <div class="segmented" id="ctrl-resample" role="group" aria-label="抽样频率">
-          <button type="button" data-value="1">1 分钟</button>
-          <button type="button" data-value="5" class="active">5 分钟</button>
-          <button type="button" data-value="15">15 分钟</button>
+      <!-- 轻量参数条 -->
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <label class="field">
+            <span>范围</span>
+            <select id="sel-scope">
+              <option value="all" selected>最近两日</option>
+              <option value="latest">仅最新日</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>平滑</span>
+            <select id="sel-rolling">
+              <option value="1">原始</option>
+              <option value="3" selected>3 分钟</option>
+              <option value="5">5 分钟</option>
+              <option value="10">10 分钟</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>抽样</span>
+            <select id="sel-resample">
+              <option value="1">1 分钟</option>
+              <option value="5" selected>5 分钟</option>
+              <option value="15">15 分钟</option>
+            </select>
+          </label>
+          <label class="check-field">
+            <input type="checkbox" id="chk-zero" checked />
+            <span>0 轴</span>
+          </label>
+        </div>
+        <div class="toolbar-right">
+          <button id="btn-reset-zoom" class="text-btn" type="button">重置缩放</button>
         </div>
       </div>
 
-      <div class="control-group">
-        <span class="control-label">交易日</span>
-        <div class="segmented" id="ctrl-scope" role="group" aria-label="交易日范围">
-          <button type="button" data-value="all" class="active">最近两天</button>
-          <button type="button" data-value="latest">仅最新日</button>
-        </div>
-      </div>
-
-      <div class="control-group control-toggles">
-        <label class="checkbox-label">
-          <input type="checkbox" id="ctrl-zero-line" checked />
-          <span>0 轴（升贴水分界）</span>
-        </label>
-        <button id="btn-reset-zoom" class="btn btn-subtle" type="button">重置缩放</button>
-      </div>
-    </section>
-
-    <main class="charts-grid" id="charts-grid">
-      <!-- 由 app.js 动态渲染 4 个期差折线图面板 -->
-    </main>
-
-    <section class="daily-section" id="daily-section" aria-label="近 5 个交易日 15:00 收盘期差对比">
-      <div class="daily-header">
-        <div>
-          <h2 class="section-title">近 5 个交易日 15:00 收盘期差对比</h2>
-          <p class="section-subtitle" id="daily-subtitle">仅对比每日 15:00 收盘时刻的期货与现货期差（剔除盘中波动）</p>
-        </div>
-        <div class="daily-actions">
-          <div class="segmented" id="ctrl-daily-type" role="group" aria-label="5日对比图表类型">
-            <button type="button" data-value="bar" class="active">分组柱图</button>
-            <button type="button" data-value="line">趋势折线</button>
+      <!-- 单指数聚焦主舞台 -->
+      <div id="focus-stage" class="focus-stage">
+        <article class="stage-card">
+          <div class="stage-head">
+            <div class="stage-title-group">
+              <h2 id="focus-title" class="stage-title">—</h2>
+              <span id="focus-spot" class="stage-spot mono"></span>
+            </div>
+            <div id="focus-chips" class="contract-pills"></div>
           </div>
-          <a class="btn btn-subtle" href="data/basis_daily_1500.csv" download="index_futures_basis_1500_5d.csv">
-            导出 5 日 CSV
-          </a>
-        </div>
+          <div id="focus-chart" class="focus-chart"></div>
+        </article>
+
+        <!-- 当前指数近 5 日 15:00 速览条 -->
+        <article class="mini-daily-card" id="focus-mini-daily">
+          <div class="mini-daily-head">
+            <span class="mini-daily-title">近 5 个交易日 15:00 收盘期差</span>
+            <button id="btn-jump-daily" class="text-btn" type="button">查看全部指数对比 →</button>
+          </div>
+          <div class="table-scroll">
+            <table id="focus-daily-table" class="clean-table"></table>
+          </div>
+        </article>
       </div>
 
-      <div class="daily-charts-grid" id="daily-charts-grid">
-        <!-- 由 app.js 动态渲染 4 个指数的 5 日 15:00 对比图 -->
-      </div>
-
-      <div class="daily-table-card">
-        <div class="daily-table-wrap">
-          <table class="daily-table" id="daily-table">
-            <!-- 由 app.js 动态渲染 5 日 15:00 对比汇总表 -->
-          </table>
-        </div>
-      </div>
+      <!-- 四图同屏紧凑网格（按需切换） -->
+      <div id="quad-stage" class="quad-stage hidden"></div>
     </section>
 
-    <footer class="page-footer">
-      <p>
-        期差定义：<code>期货价格 − 现货指数</code>（<span class="val-pos">正值 = 升水</span>，<span class="val-neg">负值 = 贴水</span>）。
-        横轴采用连续交易时段序号（自动剔除午间休市与隔夜空档），支持滚轮缩放与拖拽平移。
-      </p>
-      <p id="footer-meta" class="mono"></p>
+    <!-- 视图二：近 5 个交易日 15:00 收盘期差对比 -->
+    <section id="view-daily" class="view-section hidden">
+      <div class="daily-toolbar">
+        <div class="daily-meta">
+          <h2 class="daily-heading">近 5 个交易日 15:00 收盘期差</h2>
+          <span id="daily-range" class="daily-range mono"></span>
+        </div>
+        <div class="daily-controls">
+          <div id="daily-mode-tabs" class="pill-switch" role="group" aria-label="对比呈现方式">
+            <button type="button" data-mode="table" class="active">汇总表</button>
+            <button type="button" data-mode="bar">柱状图</button>
+            <button type="button" data-mode="line">折线图</button>
+          </div>
+          <a class="icon-btn" href="data/basis_daily_1500.csv" download="index_futures_basis_1500_5d.csv">导出 5 日 CSV</a>
+        </div>
+      </div>
+
+      <div id="daily-table-panel" class="stage-card table-card">
+        <div class="table-scroll">
+          <table id="daily-full-table" class="clean-table"></table>
+        </div>
+      </div>
+
+      <div id="daily-charts-panel" class="quad-stage hidden"></div>
+    </section>
+
+    <footer class="footer">
+      <span>期差 = 期货 − 现货（<span class="pos">正值升水</span> / <span class="neg">负值贴水</span>），横轴自动剔除午休与隔夜空档</span>
+      <span id="footer-dates" class="mono"></span>
     </footer>
   </div>
 </body>

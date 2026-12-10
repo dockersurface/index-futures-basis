@@ -3,16 +3,19 @@
 
   const STATE = {
     payload: null,
-    rollingWindow: 3,
-    resampleMinutes: 5,
-    dateScope: "all", // 'all' | 'latest'
-    showZeroLine: true,
-    singleColumn: false,
+    activeTab: "intraday", // 'intraday' | 'daily'
+    activeSpot: "000300", // 默认聚焦沪深300（若不存在取第一个）
+    quadMode: false, // false = 单指数聚焦, true = 四图同屏
+    dailyMode: "table", // 'table' | 'bar' | 'line'
+    rolling: 3,
+    resample: 5,
+    scope: "all", // 'all' | 'latest'
+    showZero: true,
     theme: "light",
-    selectedContracts: {}, // { spot_code: Set<string> }
-    charts: {}, // { spot_code: echarts.ECharts }
-    dailyChartType: "bar", // 'bar' | 'line'
-    dailyCharts: {}, // { spot_code: echarts.ECharts }
+    selected: {}, // { spot_code: Set<string> }
+    focusChart: null,
+    quadCharts: {},
+    dailyCharts: {},
   };
 
   function getPalette() {
@@ -23,331 +26,157 @@
         cs.getPropertyValue("--c-next").trim() || "#d97706",
         cs.getPropertyValue("--c-quarter").trim() || "#0d9488",
       ],
-      textPrimary: cs.getPropertyValue("--text-primary").trim(),
-      textSecondary: cs.getPropertyValue("--text-secondary").trim(),
-      textMuted: cs.getPropertyValue("--text-muted").trim(),
-      border: cs.getPropertyValue("--border-hairline").trim(),
-      surface: cs.getPropertyValue("--bg-surface").trim(),
-      pos: cs.getPropertyValue("--pos-color").trim(),
-      neg: cs.getPropertyValue("--neg-color").trim(),
+      ink: cs.getPropertyValue("--ink").trim(),
+      ink2: cs.getPropertyValue("--ink-2").trim(),
+      ink3: cs.getPropertyValue("--ink-3").trim(),
+      border: cs.getPropertyValue("--border").trim(),
+      surface: cs.getPropertyValue("--surface").trim(),
+      pos: cs.getPropertyValue("--pos").trim(),
+      neg: cs.getPropertyValue("--neg").trim(),
     };
   }
 
-  function formatSigned(val) {
-    if (val === null || val === undefined || Number.isNaN(val)) return "-";
-    const n = Number(val);
+  function fmtSigned(v) {
+    if (v === null || v === undefined || Number.isNaN(v)) return "—";
+    const n = Number(v);
     return `${n >= 0 ? "+" : ""}${n.toFixed(2)}`;
   }
 
-  function valueClass(val) {
-    if (val === null || val === undefined || Number.isNaN(val)) return "";
-    return Number(val) >= 0 ? "val-pos" : "val-neg";
+  function valCls(v) {
+    if (v === null || v === undefined || Number.isNaN(v)) return "";
+    return Number(v) >= 0 ? "pos" : "neg";
   }
 
-  function basisTag(val) {
-    if (val === null || val === undefined || Number.isNaN(val)) return "";
-    return Number(val) >= 0 ? "升水" : "贴水";
+  function getActiveGroup() {
+    const groups = STATE.payload?.groups || [];
+    return groups.find((g) => g.spot_code === STATE.activeSpot) || groups[0] || null;
   }
 
-  /**
-   * 复刻原 Python 逻辑：
-   * 1. 按日期范围过滤
-   * 2. rolling(window=W).mean() 并 dropna()
-   * 3. resample(`${R}min`).first().dropna()
-   */
-  function processContractPoints(points, rollingWindow, resampleMinutes, allowedDates) {
+  function processPoints(points, rolling, resample, allowed) {
     if (!Array.isArray(points) || points.length === 0) return [];
-
-    const filtered = allowedDates
-      ? points.filter((p) => allowedDates.has(p[0].slice(0, 10)))
-      : points;
-
+    const filtered = allowed ? points.filter((p) => allowed.has(p[0].slice(0, 10))) : points;
     if (filtered.length === 0) return [];
 
-    // 1) Rolling mean
     const smoothed = [];
-    let runningSum = 0;
-    const w = Math.max(1, Number(rollingWindow) || 1);
-
+    let sum = 0;
+    const w = Math.max(1, rolling);
     for (let i = 0; i < filtered.length; i++) {
       const [ts, spot, fut, rawBasis] = filtered[i];
-      runningSum += rawBasis;
-      if (i >= w) {
-        runningSum -= filtered[i - w][3];
-      }
+      sum += rawBasis;
+      if (i >= w) sum -= filtered[i - w][3];
       if (i >= w - 1) {
-        smoothed.push({
-          ts,
-          spot,
-          fut,
-          rawBasis,
-          basis: Number((runningSum / w).toFixed(2)),
-        });
+        smoothed.push({ ts, spot, fut, basis: Number((sum / w).toFixed(2)) });
       }
     }
+    if (resample <= 1) return smoothed;
 
-    if (resampleMinutes <= 1) {
-      return smoothed;
-    }
-
-    // 2) Floor-bucket resample .first() (与 pandas resample("5min").first() 桶边界一致)
     const buckets = new Map();
-    for (const row of smoothed) {
-      const datePart = row.ts.slice(0, 10);
-      const hh = row.ts.slice(11, 13);
-      const mm = parseInt(row.ts.slice(14, 16), 10);
-      const flooredMin = Math.floor(mm / resampleMinutes) * resampleMinutes;
-      const bucketKey = `${datePart} ${hh}:${String(flooredMin).padStart(2, "0")}`;
-      if (!buckets.has(bucketKey)) {
-        buckets.set(bucketKey, {
-          bucketKey,
-          ts: row.ts,
-          spot: row.spot,
-          fut: row.fut,
-          rawBasis: row.rawBasis,
-          basis: row.basis,
-        });
-      }
+    for (const r of smoothed) {
+      const datePart = r.ts.slice(0, 10);
+      const hh = r.ts.slice(11, 13);
+      const mm = Math.floor(parseInt(r.ts.slice(14, 16), 10) / resample) * resample;
+      const key = `${datePart} ${hh}:${String(mm).padStart(2, "0")}`;
+      if (!buckets.has(key)) buckets.set(key, { ...r, bucketKey: key });
     }
-
     return Array.from(buckets.values());
   }
 
   function getAllowedDates() {
     const dates = STATE.payload?.trading_dates || [];
-    if (dates.length === 0) return null;
-    if (STATE.dateScope === "latest") {
-      return new Set([dates[dates.length - 1]]);
-    }
-    return new Set(dates);
+    if (!dates.length) return null;
+    return STATE.scope === "latest" ? new Set([dates[dates.length - 1]]) : new Set(dates);
   }
 
   function renderHeader() {
     const p = STATE.payload;
-    const summaryEl = document.getElementById("meta-summary");
-    const sampleBanner = document.getElementById("sample-banner");
-    const footerMeta = document.getElementById("footer-meta");
+    const timeEl = document.getElementById("meta-time");
+    const sampleEl = document.getElementById("sample-tag");
+    const footerDates = document.getElementById("footer-dates");
 
-    const datesStr = (p.trading_dates || []).join(" / ") || "-";
-    summaryEl.textContent = `更新时间：${p.updated_at || "-"} (北京时间) · 交易日：${datesStr} · 基准月：${p.input_month || "-"}`;
-    footerMeta.textContent = `schema v${p.schema_version || 1} · updated ${p.updated_at || "-"}`;
-
-    if (p.is_sample) {
-      sampleBanner.classList.remove("hidden");
-    } else {
-      sampleBanner.classList.add("hidden");
-    }
+    timeEl.textContent = p.updated_at ? `更新 ${p.updated_at.slice(5, 16)}` : "";
+    sampleEl.classList.toggle("hidden", !p.is_sample);
+    footerDates.textContent = `两日盘中 ${(p.trading_dates || []).join(" / ")} · 基准月 ${p.input_month || "-"}`;
   }
 
-  function renderOverview() {
-    const container = document.getElementById("overview-strip");
-    const groups = STATE.payload.groups || [];
-    container.innerHTML = "";
+  function renderIndexTabs() {
+    const container = document.getElementById("index-tabs");
+    const groups = STATE.payload?.groups || [];
 
-    for (const grp of groups) {
-      const card = document.createElement("article");
-      card.className = "kpi-card";
-      card.setAttribute("role", "button");
-      card.setAttribute("tabindex", "0");
-      card.addEventListener("click", () => focusPanel(grp.spot_code));
-      card.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          focusPanel(grp.spot_code);
+    container.innerHTML = groups
+      .map((g) => {
+        const near = g.contracts[0];
+        const basis = g.series?.[near]?.latest_basis;
+        const active = !STATE.quadMode && g.spot_code === STATE.activeSpot;
+        return `
+          <button type="button" role="tab" aria-selected="${active}" data-spot="${g.spot_code}" class="index-tab ${active ? "active" : ""}">
+            <span class="index-tab-left">
+              <span class="index-tab-name">${g.name} <span class="mono muted">${g.prefix}</span></span>
+              <span class="index-tab-spot mono">${g.latest_spot != null ? Number(g.latest_spot).toFixed(2) : "—"}</span>
+            </span>
+            <span class="index-tab-basis mono ${valCls(basis)}">${fmtSigned(basis)}</span>
+          </button>
+        `;
+      })
+      .join("");
+
+    container.querySelectorAll(".index-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        STATE.activeSpot = btn.dataset.spot;
+        if (STATE.quadMode) {
+          STATE.quadMode = false;
+          syncQuadModeUI();
         }
+        renderIndexTabs();
+        renderFocusStage();
       });
-
-      const contractHtml = grp.contracts
-        .map((c) => {
-          const s = grp.series?.[c];
-          const val = s ? s.latest_basis : null;
-          const role = grp.contract_labels?.[c] || "";
-          return `
-            <div class="kpi-c-item">
-              <span class="kpi-c-name">${c} ${role}</span>
-              <span class="kpi-c-val ${valueClass(val)}">${formatSigned(val)}</span>
-            </div>
-          `;
-        })
-        .join("");
-
-      card.innerHTML = `
-        <div class="kpi-head">
-          <span class="kpi-title">${grp.name} · ${grp.prefix}</span>
-          <span class="kpi-code">${grp.spot_code}</span>
-        </div>
-        <div class="kpi-spot">
-          <span class="kpi-spot-price">${grp.latest_spot != null ? Number(grp.latest_spot).toFixed(2) : "-"}</span>
-          <span class="kpi-spot-label">最新现货 (${grp.latest_time ? grp.latest_time.slice(5) : "-"})</span>
-        </div>
-        <div class="kpi-contracts">${contractHtml}</div>
-      `;
-      container.appendChild(card);
-    }
+    });
   }
 
-  function focusPanel(spotCode) {
-    const el = document.getElementById(`panel-${spotCode}`);
-    if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-    el.classList.add("flash");
-    setTimeout(() => el.classList.remove("flash"), 900);
-  }
-
-  function ensurePanelsBuilt() {
-    const grid = document.getElementById("charts-grid");
-    const groups = STATE.payload.groups || [];
+  function buildIntradayOption(grp, compact = false) {
     const palette = getPalette();
+    const allowed = getAllowedDates();
+    const sel = STATE.selected[grp.spot_code] || new Set(grp.contracts);
 
-    grid.innerHTML = "";
-    Object.values(STATE.charts).forEach((ch) => ch.dispose());
-    STATE.charts = {};
-
-    for (const grp of groups) {
-      if (!STATE.selectedContracts[grp.spot_code]) {
-        STATE.selectedContracts[grp.spot_code] = new Set(grp.contracts);
-      }
-
-      const panel = document.createElement("section");
-      panel.className = "chart-panel";
-      panel.id = `panel-${grp.spot_code}`;
-
-      const chipsHtml = grp.contracts
-        .map((contract, idx) => {
-          const active = STATE.selectedContracts[grp.spot_code].has(contract);
-          const color = palette.curves[idx % palette.curves.length];
-          const role = grp.contract_labels?.[contract] || "";
-          return `
-            <button
-              type="button"
-              class="contract-chip ${active ? "active" : ""}"
-              data-spot="${grp.spot_code}"
-              data-contract="${contract}"
-              aria-pressed="${active}"
-            >
-              <span class="dot" style="background:${color}"></span>
-              <span>${contract}</span>
-              <span class="role-tag">${role}</span>
-            </button>
-          `;
-        })
-        .join("");
-
-      panel.innerHTML = `
-        <div class="panel-header">
-          <div class="panel-title-wrap">
-            <h2 class="panel-title">${grp.name}（${grp.prefix}）</h2>
-            <span class="panel-spot-meta">${grp.spot_code} · 现货 ${grp.latest_spot != null ? Number(grp.latest_spot).toFixed(2) : "-"}</span>
-          </div>
-          <div class="contract-chips">${chipsHtml}</div>
-        </div>
-        <div class="chart-canvas" id="chart-${grp.spot_code}"></div>
-        <div class="panel-stats" id="stats-${grp.spot_code}"></div>
-      `;
-
-      grid.appendChild(panel);
-
-      panel.querySelectorAll(".contract-chip").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const c = btn.dataset.contract;
-          const set = STATE.selectedContracts[grp.spot_code];
-          if (set.has(c)) {
-            if (set.size > 1) {
-              set.delete(c);
-            } else {
-              return; // 至少保留一个选中合约
-            }
-          } else {
-            set.add(c);
-          }
-          const isNowActive = set.has(c);
-          btn.classList.toggle("active", isNowActive);
-          btn.setAttribute("aria-pressed", String(isNowActive));
-          renderGroupChart(grp);
-        });
-      });
-
-      const chartEl = document.getElementById(`chart-${grp.spot_code}`);
-      const instance = echarts.init(chartEl, null, { renderer: "canvas" });
-      instance.getZr().on("dblclick", () => {
-        instance.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
-      });
-      STATE.charts[grp.spot_code] = instance;
-    }
-  }
-
-  function renderGroupChart(grp) {
-    const chart = STATE.charts[grp.spot_code];
-    if (!chart) return;
-
-    const palette = getPalette();
-    const allowedDates = getAllowedDates();
-    const selectedSet = STATE.selectedContracts[grp.spot_code] || new Set(grp.contracts);
-
-    // 对所有选中合约计算平滑+抽样结果，并构造统一的连续交易时间轴
     const perContract = new Map();
-    const timeUnionSet = new Set();
-
-    for (const contract of grp.contracts) {
-      if (!selectedSet.has(contract)) continue;
-      const rawPoints = grp.series?.[contract]?.points || [];
-      const rows = processContractPoints(
-        rawPoints,
-        STATE.rollingWindow,
-        STATE.resampleMinutes,
-        allowedDates
-      );
-      const mapByTime = new Map();
+    const tSet = new Set();
+    for (const c of grp.contracts) {
+      if (!sel.has(c)) continue;
+      const rows = processPoints(grp.series?.[c]?.points || [], STATE.rolling, STATE.resample, allowed);
+      const byT = new Map();
       for (const r of rows) {
-        const key = r.bucketKey || r.ts;
-        mapByTime.set(key, r);
-        timeUnionSet.add(key);
+        const k = r.bucketKey || r.ts;
+        byT.set(k, r);
+        tSet.add(k);
       }
-      perContract.set(contract, { rows, mapByTime });
+      perContract.set(c, { rows, byT });
     }
 
-    const timeline = Array.from(timeUnionSet).sort();
-
-    // 查找交易日分界点（连续两日之间添加竖向参考线）
+    const timeline = Array.from(tSet).sort();
     const dayBreaks = [];
     for (let i = 1; i < timeline.length; i++) {
-      const prevDate = timeline[i - 1].slice(0, 10);
-      const currDate = timeline[i].slice(0, 10);
-      if (currDate !== prevDate) {
-        dayBreaks.push({ xAxis: i, label: currDate.slice(5) });
+      if (timeline[i].slice(0, 10) !== timeline[i - 1].slice(0, 10)) {
+        dayBreaks.push({ xAxis: i, label: timeline[i].slice(5, 10) });
       }
     }
 
-    const seriesList = [];
-    let firstSeries = true;
-
-    grp.contracts.forEach((contract, idx) => {
-      if (!selectedSet.has(contract)) return;
-      const info = perContract.get(contract);
-      const color = palette.curves[idx % palette.curves.length];
-      const role = grp.contract_labels?.[contract] || "";
-
-      const data = timeline.map((t) => {
-        const item = info?.mapByTime.get(t);
-        return item ? item.basis : null;
-      });
+    const series = [];
+    let first = true;
+    grp.contracts.forEach((c, idx) => {
+      if (!sel.has(c)) return;
+      const color = palette.curves[idx % 3];
+      const role = grp.contract_labels?.[c] || "";
+      const info = perContract.get(c);
+      const data = timeline.map((t) => info?.byT.get(t)?.basis ?? null);
 
       const markLines = [];
-      if (firstSeries && STATE.showZeroLine) {
+      if (first && STATE.showZero) {
         markLines.push({
           yAxis: 0,
-          lineStyle: { color: palette.textMuted, type: "dashed", width: 1.2 },
-          label: {
-            show: true,
-            formatter: "0 (平水)",
-            position: "insideEndTop",
-            color: palette.textMuted,
-            fontSize: 11,
-            fontFamily: "JetBrains Mono, monospace",
-          },
+          lineStyle: { color: palette.ink3, type: "dashed", width: 1.1 },
+          label: { show: false },
         });
       }
-      if (firstSeries && dayBreaks.length > 0) {
+      if (first && dayBreaks.length) {
         for (const brk of dayBreaks) {
           markLines.push({
             xAxis: brk.xAxis,
@@ -356,7 +185,7 @@
               show: true,
               formatter: brk.label,
               position: "insideStartTop",
-              color: palette.textMuted,
+              color: palette.ink3,
               fontSize: 11,
               fontFamily: "JetBrains Mono, monospace",
             },
@@ -364,35 +193,31 @@
         }
       }
 
-      seriesList.push({
-        name: `${contract} (${role})`,
+      series.push({
+        name: `${c} ${role}`,
         type: "line",
         data,
         connectNulls: true,
         showSymbol: false,
         symbol: "circle",
         symbolSize: 5,
-        smooth: false,
         lineStyle: { width: 2, color },
         itemStyle: { color },
         emphasis: { focus: "series" },
-        markLine: markLines.length > 0
+        markLine: markLines.length
           ? { silent: true, symbol: ["none", "none"], animation: false, data: markLines }
           : undefined,
       });
-      firstSeries = false;
+      first = false;
     });
 
-    // 刷新该面板底部的统计条
-    renderPanelStats(grp, perContract, selectedSet, palette);
-
-    const option = {
+    return {
       animation: false,
       grid: {
-        top: 16,
-        right: 18,
-        bottom: 34,
-        left: 48,
+        top: 14,
+        right: 16,
+        bottom: 28,
+        left: compact ? 44 : 50,
       },
       tooltip: {
         trigger: "axis",
@@ -400,54 +225,37 @@
         borderColor: palette.border,
         borderWidth: 1,
         textStyle: {
-          color: palette.textPrimary,
+          color: palette.ink,
           fontSize: 12,
           fontFamily: "JetBrains Mono, Noto Sans SC, monospace",
         },
         axisPointer: {
-          type: "cross",
-          lineStyle: { color: palette.textMuted, width: 1, type: "dashed" },
-          crossStyle: { color: palette.textMuted, width: 1 },
-          label: {
-            backgroundColor: palette.textSecondary,
-            fontSize: 11,
-          },
+          type: "line",
+          lineStyle: { color: palette.ink3, width: 1, type: "dashed" },
         },
         formatter(params) {
-          if (!Array.isArray(params) || params.length === 0) return "";
-          const idx = params[0].dataIndex;
-          const tKey = timeline[idx] || "";
+          if (!Array.isArray(params) || !params.length) return "";
+          const tKey = timeline[params[0].dataIndex] || "";
           let spotVal = null;
-
-          const lines = params.map((p) => {
-            const contract = p.seriesName.split(" ")[0];
-            const item = perContract.get(contract)?.mapByTime.get(tKey);
+          const rows = params.map((p) => {
+            const c = p.seriesName.split(" ")[0];
+            const item = perContract.get(c)?.byT.get(tKey);
             if (item && spotVal === null) spotVal = item.spot;
-            const bVal = p.value;
-            const colorCls = bVal >= 0 ? palette.pos : palette.neg;
-            const futStr = item ? `期货 ${item.fut.toFixed(2)}` : "";
+            const col = p.value >= 0 ? palette.pos : palette.neg;
             return `
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:3px;">
+              <div style="display:flex;justify-content:space-between;gap:16px;margin-top:3px;">
                 <span>${p.marker}${p.seriesName}</span>
-                <span>
-                  <strong style="color:${colorCls}">${formatSigned(bVal)}</strong>
-                  <span style="opacity:0.7;margin-left:4px;font-size:11px;">${basisTag(bVal)} · ${futStr}</span>
-                </span>
+                <strong style="color:${col}">${fmtSigned(p.value)}</strong>
               </div>
             `;
           });
-
-          const spotHeader =
-            spotVal !== null
-              ? `<span style="opacity:0.75;margin-left:10px;">现货 ${spotVal.toFixed(2)}</span>`
-              : "";
-
+          const sp = spotVal !== null ? `<span style="opacity:.65;margin-left:10px;">现货 ${spotVal.toFixed(2)}</span>` : "";
           return `
-            <div style="min-width:220px;">
+            <div style="min-width:190px;">
               <div style="font-weight:600;padding-bottom:4px;margin-bottom:4px;border-bottom:1px solid ${palette.border};">
-                ${tKey.slice(5)}${spotHeader}
+                ${tKey.slice(5)}${sp}
               </div>
-              ${lines.join("")}
+              ${rows.join("")}
             </div>
           `;
         },
@@ -459,10 +267,9 @@
         axisLine: { lineStyle: { color: palette.border } },
         axisTick: { show: false },
         axisLabel: {
-          color: palette.textMuted,
+          color: palette.ink3,
           fontSize: 11,
           fontFamily: "JetBrains Mono, monospace",
-          interval: "auto",
           hideOverlap: true,
         },
       },
@@ -473,313 +280,227 @@
         axisTick: { show: false },
         splitLine: { lineStyle: { color: palette.border, type: "dashed" } },
         axisLabel: {
-          color: palette.textMuted,
+          color: palette.ink3,
           fontSize: 11,
           fontFamily: "JetBrains Mono, monospace",
           formatter: (v) => (v > 0 ? `+${v}` : `${v}`),
         },
       },
-      dataZoom: [
-        {
-          type: "inside",
-          xAxisIndex: 0,
-          filterMode: "none",
-        },
-      ],
-      series: seriesList,
+      dataZoom: [{ type: "inside", xAxisIndex: 0, filterMode: "none" }],
+      series,
     };
-
-    chart.setOption(option, true);
   }
 
-  function renderPanelStats(grp, perContract, selectedSet, palette) {
-    const statsEl = document.getElementById(`stats-${grp.spot_code}`);
-    if (!statsEl) return;
+  function renderContractPills(container, grp, onToggle) {
+    const palette = getPalette();
+    const sel = STATE.selected[grp.spot_code];
+    container.innerHTML = grp.contracts
+      .map((c, idx) => {
+        const active = sel.has(c);
+        const color = palette.curves[idx % 3];
+        const role = grp.contract_labels?.[c] || "";
+        const val = grp.series?.[c]?.latest_basis;
+        return `
+          <button type="button" data-contract="${c}" class="contract-pill ${active ? "" : "inactive"}" aria-pressed="${active}">
+            <span class="dot" style="background:${color}"></span>
+            <span>${c}</span>
+            <span class="role">${role}</span>
+            <span class="val ${valCls(val)}">${fmtSigned(val)}</span>
+          </button>
+        `;
+      })
+      .join("");
 
-    const blocks = [];
-    grp.contracts.forEach((contract, idx) => {
-      if (!selectedSet.has(contract)) return;
-      const color = palette.curves[idx % palette.curves.length];
-      const rows = perContract.get(contract)?.rows || [];
-      if (rows.length === 0) return;
+    container.querySelectorAll(".contract-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const c = btn.dataset.contract;
+        if (sel.has(c)) {
+          if (sel.size <= 1) return;
+          sel.delete(c);
+        } else {
+          sel.add(c);
+        }
+        onToggle();
+      });
+    });
+  }
 
-      const values = rows.map((r) => r.basis);
-      const latest = values[values.length - 1];
-      const maxVal = Math.max(...values);
-      const minVal = Math.min(...values);
-      const meanVal = values.reduce((a, b) => a + b, 0) / values.length;
+  function renderFocusStage() {
+    const grp = getActiveGroup();
+    if (!grp) return;
 
-      blocks.push(`
-        <div class="stat-row">
-          <div class="stat-row-top">
-            <span class="stat-contract">
-              <span class="dot" style="background:${color}"></span>
-              ${contract}
-            </span>
-            <span class="stat-latest ${valueClass(latest)}">${formatSigned(latest)} ${basisTag(latest)}</span>
-          </div>
-          <div class="stat-row-bottom">
-            <span>高 ${formatSigned(maxVal)}</span>
-            <span>低 ${formatSigned(minVal)}</span>
-            <span>均 ${formatSigned(meanVal)}</span>
-          </div>
-        </div>
-      `);
+    document.getElementById("focus-title").textContent = `${grp.name}（${grp.prefix}）`;
+    document.getElementById("focus-spot").textContent =
+      `${grp.spot_code} · 现货 ${grp.latest_spot != null ? Number(grp.latest_spot).toFixed(2) : "—"}`;
+
+    renderContractPills(document.getElementById("focus-chips"), grp, () => {
+      renderFocusStage();
     });
 
-    statsEl.innerHTML = blocks.join("");
+    const chartEl = document.getElementById("focus-chart");
+    if (!STATE.focusChart) {
+      STATE.focusChart = echarts.init(chartEl, null, { renderer: "canvas" });
+      STATE.focusChart.getZr().on("dblclick", () => {
+        STATE.focusChart.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
+      });
+    }
+    STATE.focusChart.setOption(buildIntradayOption(grp, false), true);
+    STATE.focusChart.resize();
+
+    // 渲染该指数的近 5 日 15:00 速览表
+    renderSingleGroupDailyTable(grp);
   }
 
-  function ensureDailyBuilt() {
-    const grid = document.getElementById("daily-charts-grid");
-    const section = document.getElementById("daily-section");
-    if (!grid || !section) return;
-
-    const groups = STATE.payload?.groups || [];
-    const hasDaily = groups.some((g) => (g.daily_1500?.dates || []).length > 0);
-    if (!hasDaily) {
-      section.classList.add("hidden");
+  function renderSingleGroupDailyTable(grp) {
+    const card = document.getElementById("focus-mini-daily");
+    const table = document.getElementById("focus-daily-table");
+    const d1500 = grp.daily_1500;
+    const dates = d1500?.dates || [];
+    if (!dates.length) {
+      card.classList.add("hidden");
       return;
     }
-    section.classList.remove("hidden");
+    card.classList.remove("hidden");
 
-    const allDates = groups[0]?.daily_1500?.dates || [];
-    const subtitle = document.getElementById("daily-subtitle");
-    if (subtitle && allDates.length > 0) {
-      subtitle.textContent = `对比近 ${allDates.length} 个交易日（${allDates[0]} ~ ${allDates[allDates.length - 1]}）每日 15:00 收盘期差（期货 − 现货）`;
-    }
+    const headCols = dates.map((d) => `<th class="mono">${d.slice(5)}</th>`).join("");
+    const rows = grp.contracts
+      .map((c) => {
+        const entries = d1500.contracts?.[c] || [];
+        const byDate = new Map(entries.map((e) => [e.date, e]));
+        const role = grp.contract_labels?.[c] || "";
+        const cells = dates
+          .map((d) => {
+            const item = byDate.get(d);
+            return item
+              ? `<td class="table-val ${valCls(item.basis)}">${fmtSigned(item.basis)}</td>`
+              : `<td class="mono muted">—</td>`;
+          })
+          .join("");
+        const d5 = entries.length >= 2 ? entries[entries.length - 1].basis - entries[0].basis : null;
+        return `
+          <tr>
+            <td class="mono">${c} <span class="muted" style="font-family:var(--font-sans);font-size:12px;">${role}</span></td>
+            ${cells}
+            <td class="table-val ${valCls(d5)}">${fmtSigned(d5)}</td>
+          </tr>
+        `;
+      })
+      .join("");
 
-    grid.innerHTML = "";
-    Object.values(STATE.dailyCharts).forEach((ch) => ch.dispose());
-    STATE.dailyCharts = {};
+    table.innerHTML = `
+      <thead>
+        <tr>
+          <th>合约</th>
+          ${headCols}
+          <th>5 日变动</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    `;
+  }
+
+  function renderQuadStage() {
+    const container = document.getElementById("quad-stage");
+    const groups = STATE.payload?.groups || [];
+    Object.values(STATE.quadCharts).forEach((ch) => ch.dispose());
+    STATE.quadCharts = {};
+    container.innerHTML = "";
 
     for (const grp of groups) {
       const card = document.createElement("article");
-      card.className = "daily-chart-card";
+      card.className = "quad-card";
       card.innerHTML = `
-        <div class="daily-chart-head">
-          <h3>${grp.name}（${grp.prefix}）15:00 期差</h3>
-          <span class="panel-spot-meta">${grp.spot_code}</span>
+        <div class="quad-head">
+          <h3>${grp.name} <span class="mono muted">${grp.prefix} · ${grp.latest_spot != null ? Number(grp.latest_spot).toFixed(2) : "—"}</span></h3>
+          <div class="contract-pills" id="quad-pills-${grp.spot_code}"></div>
         </div>
-        <div class="daily-chart-canvas" id="daily-chart-${grp.spot_code}"></div>
+        <div class="quad-chart" id="quad-chart-${grp.spot_code}"></div>
       `;
-      grid.appendChild(card);
+      container.appendChild(card);
 
-      const el = document.getElementById(`daily-chart-${grp.spot_code}`);
-      STATE.dailyCharts[grp.spot_code] = echarts.init(el, null, { renderer: "canvas" });
+      const ch = echarts.init(document.getElementById(`quad-chart-${grp.spot_code}`), null, { renderer: "canvas" });
+      ch.getZr().on("dblclick", () => ch.dispatchAction({ type: "dataZoom", start: 0, end: 100 }));
+      STATE.quadCharts[grp.spot_code] = ch;
+
+      const refreshOne = () => {
+        renderContractPills(document.getElementById(`quad-pills-${grp.spot_code}`), grp, refreshOne);
+        ch.setOption(buildIntradayOption(grp, true), true);
+      };
+      refreshOne();
     }
   }
 
-  function renderDailyGroupChart(grp) {
-    const chart = STATE.dailyCharts[grp.spot_code];
-    const d1500 = grp.daily_1500;
-    if (!chart || !d1500 || !(d1500.dates || []).length) return;
-
-    const palette = getPalette();
-    const dates = d1500.dates;
-    const chartType = STATE.dailyChartType; // 'bar' | 'line'
-
-    const seriesList = grp.contracts.map((contract, idx) => {
-      const color = palette.curves[idx % palette.curves.length];
-      const role = grp.contract_labels?.[contract] || "";
-      const entries = d1500.contracts?.[contract] || [];
-      const byDate = new Map(entries.map((e) => [e.date, e]));
-
-      const data = dates.map((d) => {
-        const item = byDate.get(d);
-        return item ? item.basis : null;
-      });
-
-      const baseSeries = {
-        name: `${contract} (${role})`,
-        type: chartType,
-        data,
-        itemStyle: { color, borderRadius: chartType === "bar" ? [3, 3, 0, 0] : 0 },
-      };
-
-      if (chartType === "bar") {
-        baseSeries.barMaxWidth = 18;
-        baseSeries.barGap = "18%";
-      } else {
-        baseSeries.lineStyle = { width: 2.2, color };
-        baseSeries.symbol = "circle";
-        baseSeries.symbolSize = 6;
-      }
-
-      if (idx === 0 && STATE.showZeroLine) {
-        baseSeries.markLine = {
-          silent: true,
-          symbol: ["none", "none"],
-          animation: false,
-          data: [
-            {
-              yAxis: 0,
-              lineStyle: { color: palette.textMuted, type: "dashed", width: 1.2 },
-              label: { show: false },
-            },
-          ],
-        };
-      }
-      return baseSeries;
-    });
-
-    const option = {
-      animation: false,
-      legend: {
-        top: 0,
-        right: 0,
-        itemWidth: 10,
-        itemHeight: 8,
-        textStyle: {
-          color: palette.textSecondary,
-          fontSize: 11,
-          fontFamily: "JetBrains Mono, Noto Sans SC, monospace",
-        },
-      },
-      grid: {
-        top: 28,
-        right: 12,
-        bottom: 26,
-        left: 46,
-      },
-      tooltip: {
-        trigger: "axis",
-        axisPointer: { type: chartType === "bar" ? "shadow" : "line" },
-        backgroundColor: palette.surface,
-        borderColor: palette.border,
-        borderWidth: 1,
-        textStyle: {
-          color: palette.textPrimary,
-          fontSize: 12,
-          fontFamily: "JetBrains Mono, Noto Sans SC, monospace",
-        },
-        formatter(params) {
-          if (!Array.isArray(params) || params.length === 0) return "";
-          const dStr = dates[params[0].dataIndex];
-          const spotClose = d1500.spot?.[dStr];
-          const rows = params.map((p) => {
-            const contract = p.seriesName.split(" ")[0];
-            const entry = (d1500.contracts?.[contract] || []).find((e) => e.date === dStr);
-            const bVal = p.value;
-            const cColor = bVal >= 0 ? palette.pos : palette.neg;
-            const chgText =
-              entry && entry.change !== null && entry.change !== undefined
-                ? ` (较前日 ${formatSigned(entry.change)})`
-                : "";
-            return `
-              <div style="display:flex;justify-content:space-between;gap:12px;margin-top:3px;">
-                <span>${p.marker}${p.seriesName}</span>
-                <span><strong style="color:${cColor}">${formatSigned(bVal)}</strong><span style="opacity:0.75;font-size:11px;">${chgText}</span></span>
-              </div>
-            `;
-          });
-          const spotMeta =
-            spotClose != null
-              ? `<span style="opacity:0.75;margin-left:10px;">现货 ${Number(spotClose).toFixed(2)}</span>`
-              : "";
-          return `
-            <div style="min-width:225px;">
-              <div style="font-weight:600;padding-bottom:4px;margin-bottom:4px;border-bottom:1px solid ${palette.border};">
-                ${dStr} 15:00${spotMeta}
-              </div>
-              ${rows.join("")}
-            </div>
-          `;
-        },
-      },
-      xAxis: {
-        type: "category",
-        data: dates.map((d) => d.slice(5)),
-        axisLine: { lineStyle: { color: palette.border } },
-        axisTick: { show: false },
-        axisLabel: {
-          color: palette.textMuted,
-          fontSize: 11,
-          fontFamily: "JetBrains Mono, monospace",
-        },
-      },
-      yAxis: {
-        type: "value",
-        scale: chartType === "line",
-        axisLine: { show: false },
-        axisTick: { show: false },
-        splitLine: { lineStyle: { color: palette.border, type: "dashed" } },
-        axisLabel: {
-          color: palette.textMuted,
-          fontSize: 11,
-          fontFamily: "JetBrains Mono, monospace",
-          formatter: (v) => (v > 0 ? `+${v}` : `${v}`),
-        },
-      },
-      series: seriesList,
-    };
-
-    chart.setOption(option, true);
+  function syncQuadModeUI() {
+    const btn = document.getElementById("btn-grid-mode");
+    const focusEl = document.getElementById("focus-stage");
+    const quadEl = document.getElementById("quad-stage");
+    btn.classList.toggle("active", STATE.quadMode);
+    btn.textContent = STATE.quadMode ? "单图聚焦" : "四图同屏";
+    focusEl.classList.toggle("hidden", STATE.quadMode);
+    quadEl.classList.toggle("hidden", !STATE.quadMode);
   }
 
-  function renderDailyTable() {
-    const table = document.getElementById("daily-table");
-    if (!table) return;
+  function renderDailyView() {
+    const groups = STATE.payload?.groups || [];
+    const dates = groups[0]?.daily_1500?.dates || [];
+    const rangeEl = document.getElementById("daily-range");
+    if (rangeEl) {
+      rangeEl.textContent = dates.length ? `${dates[0]} ~ ${dates[dates.length - 1]}` : "";
+    }
 
+    const tablePanel = document.getElementById("daily-table-panel");
+    const chartsPanel = document.getElementById("daily-charts-panel");
+    const isTable = STATE.dailyMode === "table";
+    tablePanel.classList.toggle("hidden", !isTable);
+    chartsPanel.classList.toggle("hidden", isTable);
+
+    if (isTable) {
+      renderDailyFullTable();
+    } else {
+      renderDailyCharts(STATE.dailyMode);
+    }
+  }
+
+  function renderDailyFullTable() {
+    const table = document.getElementById("daily-full-table");
     const groups = STATE.payload?.groups || [];
     const dateSet = new Set();
     for (const g of groups) {
       for (const d of g.daily_1500?.dates || []) dateSet.add(d);
     }
     const dates = Array.from(dateSet).sort();
-    if (dates.length === 0) {
+    if (!dates.length) {
       table.innerHTML = "";
       return;
     }
 
     const headCols = dates.map((d) => `<th class="mono">${d.slice(5)} 15:00</th>`).join("");
-    let bodyHtml = "";
+    let body = "";
 
-    for (const grp of groups) {
-      const d1500 = grp.daily_1500 || {};
-      grp.contracts.forEach((contract, idx) => {
-        const entries = d1500.contracts?.[contract] || [];
+    groups.forEach((grp, gIdx) => {
+      grp.contracts.forEach((c, cIdx) => {
+        const entries = grp.daily_1500?.contracts?.[c] || [];
         const byDate = new Map(entries.map((e) => [e.date, e]));
-        const role = grp.contract_labels?.[contract] || "";
-
+        const role = grp.contract_labels?.[c] || "";
         const cells = dates
           .map((d) => {
             const item = byDate.get(d);
-            if (!item) return `<td class="mono">-</td>`;
-            const chgStr =
-              item.change !== null && item.change !== undefined
-                ? `<span class="cell-sub">${formatSigned(item.change)}</span>`
-                : `<span class="cell-sub">—</span>`;
-            return `
-              <td>
-                <span class="cell-main ${valueClass(item.basis)}">${formatSigned(item.basis)}</span>
-                ${chgStr}
-              </td>
-            `;
+            return item
+              ? `<td class="table-val ${valCls(item.basis)}">${fmtSigned(item.basis)}</td>`
+              : `<td class="mono muted">—</td>`;
           })
           .join("");
-
-        let fiveDayDeltaHtml = `<td class="mono">-</td>`;
-        if (entries.length >= 2) {
-          const d5 = entries[entries.length - 1].basis - entries[0].basis;
-          fiveDayDeltaHtml = `<td class="cell-main ${valueClass(d5)}">${formatSigned(d5)}</td>`;
-        }
-
-        const indexCell =
-          idx === 0
-            ? `<strong>${grp.name}</strong> <span class="mono" style="color:var(--text-muted)">${grp.prefix}</span>`
-            : "";
-
-        bodyHtml += `
-          <tr class="${idx === 0 ? "group-start" : ""}">
-            <td>${indexCell}</td>
-            <td class="mono">${contract} <span style="font-family:var(--font-sans);font-size:11px;color:var(--text-muted)">${role}</span></td>
+        const d5 = entries.length >= 2 ? entries[entries.length - 1].basis - entries[0].basis : null;
+        body += `
+          <tr class="${cIdx === 0 && gIdx > 0 ? "group-sep" : ""}">
+            <td>${cIdx === 0 ? `<strong>${grp.name}</strong> <span class="mono muted">${grp.prefix}</span>` : ""}</td>
+            <td class="mono">${c} <span class="muted" style="font-family:var(--font-sans);font-size:12px;">${role}</span></td>
             ${cells}
-            ${fiveDayDeltaHtml}
+            <td class="table-val ${valCls(d5)}">${fmtSigned(d5)}</td>
           </tr>
         `;
       });
-    }
+    });
 
     table.innerHTML = `
       <thead>
@@ -790,117 +511,227 @@
           <th>5 日变动</th>
         </tr>
       </thead>
-      <tbody>${bodyHtml}</tbody>
+      <tbody>${body}</tbody>
     `;
   }
 
-  function renderAllDailyCharts() {
-    if (!STATE.payload) return;
-    for (const grp of STATE.payload.groups || []) {
-      renderDailyGroupChart(grp);
-    }
-    renderDailyTable();
-  }
-
-  function renderAllCharts() {
-    if (!STATE.payload) return;
-    for (const grp of STATE.payload.groups || []) {
-      renderGroupChart(grp);
-    }
-    renderAllDailyCharts();
-  }
-
-  function updateChipDots() {
+  function renderDailyCharts(type) {
+    const container = document.getElementById("daily-charts-panel");
+    const groups = STATE.payload?.groups || [];
     const palette = getPalette();
-    for (const grp of STATE.payload?.groups || []) {
-      grp.contracts.forEach((contract, idx) => {
-        const dot = document.querySelector(
-          `.contract-chip[data-spot="${grp.spot_code}"][data-contract="${contract}"] .dot`
-        );
-        if (dot) dot.style.background = palette.curves[idx % palette.curves.length];
+
+    Object.values(STATE.dailyCharts).forEach((ch) => ch.dispose());
+    STATE.dailyCharts = {};
+    container.innerHTML = "";
+
+    for (const grp of groups) {
+      const d1500 = grp.daily_1500;
+      if (!d1500 || !(d1500.dates || []).length) continue;
+
+      const card = document.createElement("article");
+      card.className = "quad-card";
+      card.innerHTML = `
+        <div class="quad-head">
+          <h3>${grp.name} <span class="mono muted">${grp.prefix} · 15:00 收盘</span></h3>
+        </div>
+        <div class="quad-chart" id="daily-ch-${grp.spot_code}"></div>
+      `;
+      container.appendChild(card);
+
+      const ch = echarts.init(document.getElementById(`daily-ch-${grp.spot_code}`), null, { renderer: "canvas" });
+      STATE.dailyCharts[grp.spot_code] = ch;
+
+      const dates = d1500.dates;
+      const series = grp.contracts.map((c, idx) => {
+        const color = palette.curves[idx % 3];
+        const role = grp.contract_labels?.[c] || "";
+        const byDate = new Map((d1500.contracts?.[c] || []).map((e) => [e.date, e]));
+        const s = {
+          name: `${c} ${role}`,
+          type,
+          data: dates.map((d) => byDate.get(d)?.basis ?? null),
+          itemStyle: { color, borderRadius: type === "bar" ? [3, 3, 0, 0] : 0 },
+        };
+        if (type === "bar") {
+          s.barMaxWidth = 18;
+          s.barGap = "18%";
+        } else {
+          s.lineStyle = { width: 2.2, color };
+          s.symbol = "circle";
+          s.symbolSize = 6;
+        }
+        if (idx === 0) {
+          s.markLine = {
+            silent: true,
+            symbol: ["none", "none"],
+            animation: false,
+            data: [{ yAxis: 0, lineStyle: { color: palette.ink3, type: "dashed", width: 1.1 }, label: { show: false } }],
+          };
+        }
+        return s;
+      });
+
+      ch.setOption({
+        animation: false,
+        legend: {
+          top: 0,
+          right: 0,
+          itemWidth: 10,
+          itemHeight: 8,
+          textStyle: { color: palette.ink2, fontSize: 11, fontFamily: "JetBrains Mono, Noto Sans SC, monospace" },
+        },
+        grid: { top: 28, right: 14, bottom: 26, left: 46 },
+        tooltip: {
+          trigger: "axis",
+          axisPointer: { type: type === "bar" ? "shadow" : "line" },
+          backgroundColor: palette.surface,
+          borderColor: palette.border,
+          borderWidth: 1,
+          textStyle: { color: palette.ink, fontSize: 12, fontFamily: "JetBrains Mono, Noto Sans SC, monospace" },
+          formatter(params) {
+            if (!Array.isArray(params) || !params.length) return "";
+            const dStr = dates[params[0].dataIndex];
+            const sp = d1500.spot?.[dStr];
+            const rows = params.map((p) => {
+              const col = p.value >= 0 ? palette.pos : palette.neg;
+              return `
+                <div style="display:flex;justify-content:space-between;gap:14px;margin-top:3px;">
+                  <span>${p.marker}${p.seriesName}</span>
+                  <strong style="color:${col}">${fmtSigned(p.value)}</strong>
+                </div>
+              `;
+            });
+            return `
+              <div style="min-width:190px;">
+                <div style="font-weight:600;padding-bottom:4px;margin-bottom:4px;border-bottom:1px solid ${palette.border};">
+                  ${dStr} 15:00 ${sp != null ? `<span style="opacity:.65;margin-left:8px;">现货 ${Number(sp).toFixed(2)}</span>` : ""}
+                </div>
+                ${rows.join("")}
+              </div>
+            `;
+          },
+        },
+        xAxis: {
+          type: "category",
+          data: dates.map((d) => d.slice(5)),
+          axisLine: { lineStyle: { color: palette.border } },
+          axisTick: { show: false },
+          axisLabel: { color: palette.ink3, fontSize: 11, fontFamily: "JetBrains Mono, monospace" },
+        },
+        yAxis: {
+          type: "value",
+          scale: type === "line",
+          axisLine: { show: false },
+          axisTick: { show: false },
+          splitLine: { lineStyle: { color: palette.border, type: "dashed" } },
+          axisLabel: {
+            color: palette.ink3,
+            fontSize: 11,
+            fontFamily: "JetBrains Mono, monospace",
+            formatter: (v) => (v > 0 ? `+${v}` : `${v}`),
+          },
+        },
+        series,
       });
     }
   }
 
-  function bindSegmented(containerId, onChange) {
-    const el = document.getElementById(containerId);
-    if (!el) return;
-    el.querySelectorAll("button").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        el.querySelectorAll("button").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        onChange(btn.dataset.value);
-      });
+  function switchTab(tab) {
+    STATE.activeTab = tab;
+    document.querySelectorAll("#main-tabs button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tab);
     });
+    document.getElementById("view-intraday").classList.toggle("hidden", tab !== "intraday");
+    document.getElementById("view-daily").classList.toggle("hidden", tab !== "daily");
+
+    if (!STATE.payload) return;
+    if (tab === "intraday") {
+      if (STATE.quadMode) renderQuadStage();
+      else renderFocusStage();
+    } else {
+      renderDailyView();
+    }
+  }
+
+  function renderCurrentView() {
+    if (!STATE.payload) return;
+    renderHeader();
+    renderIndexTabs();
+    syncQuadModeUI();
+    if (STATE.activeTab === "intraday") {
+      if (STATE.quadMode) renderQuadStage();
+      else renderFocusStage();
+    } else {
+      renderDailyView();
+    }
   }
 
   function applyTheme(theme) {
     STATE.theme = theme;
     document.documentElement.setAttribute("data-theme", theme);
     const btn = document.getElementById("btn-theme");
-    if (btn) btn.textContent = theme === "dark" ? "浅色模式" : "深色模式";
+    if (btn) btn.textContent = theme === "dark" ? "浅色" : "深色";
     try {
       localStorage.setItem("basis_theme", theme);
     } catch (_) {}
-    if (STATE.payload) {
-      updateChipDots();
-      renderAllCharts();
-    }
+    if (STATE.payload) renderCurrentView();
   }
 
-  function bindControls() {
-    bindSegmented("ctrl-rolling", (val) => {
-      STATE.rollingWindow = parseInt(val, 10);
-      renderAllCharts();
+  function bindEvents() {
+    document.querySelectorAll("#main-tabs button").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
-    bindSegmented("ctrl-resample", (val) => {
-      STATE.resampleMinutes = parseInt(val, 10);
-      renderAllCharts();
+    document.getElementById("btn-jump-daily")?.addEventListener("click", () => switchTab("daily"));
+
+    document.getElementById("btn-grid-mode")?.addEventListener("click", () => {
+      STATE.quadMode = !STATE.quadMode;
+      syncQuadModeUI();
+      renderIndexTabs();
+      if (STATE.quadMode) renderQuadStage();
+      else renderFocusStage();
     });
 
-    bindSegmented("ctrl-scope", (val) => {
-      STATE.dateScope = val;
-      renderAllCharts();
+    document.getElementById("sel-scope")?.addEventListener("change", (e) => {
+      STATE.scope = e.target.value;
+      renderCurrentView();
     });
-
-    bindSegmented("ctrl-daily-type", (val) => {
-      STATE.dailyChartType = val;
-      renderAllDailyCharts();
+    document.getElementById("sel-rolling")?.addEventListener("change", (e) => {
+      STATE.rolling = parseInt(e.target.value, 10);
+      renderCurrentView();
     });
-
-    document.getElementById("ctrl-zero-line")?.addEventListener("change", (e) => {
-      STATE.showZeroLine = e.target.checked;
-      renderAllCharts();
+    document.getElementById("sel-resample")?.addEventListener("change", (e) => {
+      STATE.resample = parseInt(e.target.value, 10);
+      renderCurrentView();
+    });
+    document.getElementById("chk-zero")?.addEventListener("change", (e) => {
+      STATE.showZero = e.target.checked;
+      renderCurrentView();
     });
 
     document.getElementById("btn-reset-zoom")?.addEventListener("click", () => {
-      Object.values(STATE.charts).forEach((ch) => {
-        ch.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
-      });
+      if (STATE.focusChart) STATE.focusChart.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
+      Object.values(STATE.quadCharts).forEach((ch) => ch.dispatchAction({ type: "dataZoom", start: 0, end: 100 }));
     });
 
-    document.getElementById("btn-layout")?.addEventListener("click", (e) => {
-      STATE.singleColumn = !STATE.singleColumn;
-      const grid = document.getElementById("charts-grid");
-      grid.classList.toggle("single-col", STATE.singleColumn);
-      e.currentTarget.textContent = STATE.singleColumn ? "双列视图" : "单列视图";
-      setTimeout(() => {
-        Object.values(STATE.charts).forEach((ch) => ch.resize());
-        Object.values(STATE.dailyCharts).forEach((ch) => ch.resize());
-      }, 60);
+    document.querySelectorAll("#daily-mode-tabs button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        STATE.dailyMode = btn.dataset.mode;
+        document.querySelectorAll("#daily-mode-tabs button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        renderDailyView();
+      });
     });
 
     document.getElementById("btn-theme")?.addEventListener("click", () => {
       applyTheme(STATE.theme === "dark" ? "light" : "dark");
     });
 
-    document.getElementById("btn-refresh")?.addEventListener("click", () => {
-      loadData(true);
-    });
+    document.getElementById("btn-refresh")?.addEventListener("click", () => loadData(true));
 
     window.addEventListener("resize", () => {
-      Object.values(STATE.charts).forEach((ch) => ch.resize());
+      if (STATE.focusChart) STATE.focusChart.resize();
+      Object.values(STATE.quadCharts).forEach((ch) => ch.resize());
       Object.values(STATE.dailyCharts).forEach((ch) => ch.resize());
     });
   }
@@ -909,7 +740,6 @@
     const errEl = document.getElementById("error-banner");
     const refreshBtn = document.getElementById("btn-refresh");
     errEl.classList.add("hidden");
-
     if (refreshBtn) {
       refreshBtn.disabled = true;
       refreshBtn.textContent = "加载中…";
@@ -921,25 +751,27 @@
         data = window.__INLINE_BASIS_DATA__;
       } else {
         const res = await fetch(`data/basis.json?t=${Date.now()}`, { cache: "no-store" });
-        if (!res.ok) {
-          throw new Error(`无法读取 data/basis.json (HTTP ${res.status})`);
-        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         data = await res.json();
       }
 
       STATE.payload = data;
-      renderHeader();
-      renderOverview();
-      ensurePanelsBuilt();
-      ensureDailyBuilt();
-      renderAllCharts();
+      for (const g of data.groups || []) {
+        if (!STATE.selected[g.spot_code]) {
+          STATE.selected[g.spot_code] = new Set(g.contracts);
+        }
+      }
+      if (!data.groups?.some((g) => g.spot_code === STATE.activeSpot) && data.groups?.length) {
+        STATE.activeSpot = data.groups[0].spot_code;
+      }
+      renderCurrentView();
     } catch (err) {
-      errEl.textContent = `数据加载失败：${err.message}。如果是本地直接双击打开 HTML，请通过本地 HTTP 服务或 GitHub Pages 访问。`;
+      errEl.textContent = `无法加载 data/basis.json（${err.message}）。本地查看请使用 HTTP 服务或部署到 GitHub Pages。`;
       errEl.classList.remove("hidden");
     } finally {
       if (refreshBtn) {
         refreshBtn.disabled = false;
-        refreshBtn.textContent = "刷新数据";
+        refreshBtn.textContent = "刷新";
       }
     }
   }
@@ -951,11 +783,11 @@
         STATE.theme = saved;
         document.documentElement.setAttribute("data-theme", saved);
         const btn = document.getElementById("btn-theme");
-        if (btn) btn.textContent = saved === "dark" ? "浅色模式" : "深色模式";
+        if (btn) btn.textContent = saved === "dark" ? "浅色" : "深色";
       }
     } catch (_) {}
 
-    bindControls();
+    bindEvents();
     loadData(false);
   });
 })();
