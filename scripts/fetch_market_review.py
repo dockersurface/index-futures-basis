@@ -658,11 +658,15 @@ def fetch_core_indices_and_turnover(
 
     # 优先 3（抗 push2 限流主力）：结合同花顺精确三市总量 + 新浪实时沪深拆分 + 沪深交易所官方历史日成交补齐近 6 天
     target_dates = recent_trade_dates[-6:] if recent_trade_dates else ([latest_date] if latest_date else [])
-    is_post_close = bool(target_dates and (target_dates[-1] < now_cn.date() or now_cn.time() >= dt.time(14, 58)))
+    is_intraday_session = (now_cn.weekday() < 5) and (dt.time(9, 15) <= now_cn.time() < dt.time(14, 58))
+    is_post_close = not is_intraday_session
     turnover_source = "sina_exchange"
 
-    if target_dates:
-        today_d = target_dates[-1]
+    if target_dates or ths_turnover:
+        if now_cn.weekday() < 5 and now_cn.time() >= dt.time(14, 58):
+            today_d = now_cn.date()
+        else:
+            today_d = target_dates[-1] if target_dates else now_cn.date()
         today_k = today_d.isoformat()
         sina_today = _fetch_sina_today_turnover_yi()
 
@@ -679,11 +683,12 @@ def fetch_core_indices_and_turnover(
                     else sina_today.get("北交", 0.0)
                 )
                 today_entry.update({"沪市": sse_v, "深市": szse_v, "北交": bse_v})
-            # 仅在收盘后（或非当日历史收盘）才写入持久化历史缓存，避免盘中半天数据污染 5 日均量
+            # 仅在收盘后（非盘中交易时段）才写入持久化历史缓存，绝不用盘中半天数据覆盖昨日收盘
             if is_post_close and ths_total > 1000:
                 turnover_history[today_k] = today_entry
-                if len(target_dates) >= 2 and ths_turnover.get("prev", 0) > 1000:
-                    prev_k = target_dates[-2].isoformat()
+                prev_candidates = [d for d in target_dates if d < today_d]
+                if prev_candidates and ths_turnover.get("prev", 0) > 1000:
+                    prev_k = prev_candidates[-1].isoformat()
                     prev_old = turnover_history.get(prev_k, {})
                     if prev_old.get("source") != "10jqka":
                         prev_total = round(float(ths_turnover["prev"]), 2)
@@ -709,10 +714,10 @@ def fetch_core_indices_and_turnover(
             logger.info("新浪实时三市成交额（%s）：%.0f 亿（%s）", today_d, sse_v + szse_v + bse_v, sina_today)
         _sleep(min_delay, max_delay)
 
-        # 仅对本地缓存中缺失的历史交易日查询上交所 + 深交所官方日概况
+        # 仅对本地缓存中缺失的已收盘历史交易日查询上交所 + 深交所官方日概况
         for d in target_dates:
             d_str = d.isoformat()
-            if d == today_d and not is_post_close:
+            if is_intraday_session and d >= now_cn.date():
                 continue
             if d_str in turnover_history and turnover_history[d_str].get("total", 0) > 1000:
                 continue
@@ -736,13 +741,15 @@ def fetch_core_indices_and_turnover(
     turnover_info: dict[str, Any] | None = None
     valid_dates = sorted(k for k, v in turnover_history.items() if v.get("total", 0) > 1000)
 
-    # 盘中强制采集（--review-mode always 且未到 14:58）时，直接展示同花顺当日实时成交与预测全天
-    if not is_post_close and ths_turnover and ths_turnover.get("today", 0) > 0:
+    # 盘中强制采集（--review-mode always 且在 09:15-14:58）时，以预测全天对比昨日全天和 5 日均量
+    if is_intraday_session and ths_turnover and ths_turnover.get("today", 0) > 0:
         today_amt = float(ths_turnover["today"])
+        pred_amt = float(ths_turnover["predicted"]) if ths_turnover.get("predicted") else None
         prev_amt = ths_turnover.get("prev")
         if prev_amt is None and valid_dates:
             prev_amt = float(turnover_history[valid_dates[-1]]["total"])
-        diff_prev = (today_amt - float(prev_amt)) if prev_amt else None
+        cmp_amt = pred_amt if pred_amt is not None else today_amt
+        diff_prev = (cmp_amt - float(prev_amt)) if prev_amt else None
         pct_prev = (
             ths_turnover.get("change_pct")
             if ths_turnover.get("change_pct") is not None
@@ -753,15 +760,14 @@ def fetch_core_indices_and_turnover(
             if valid_dates
             else None
         )
-        base_for_ma5 = float(ths_turnover["predicted"]) if ths_turnover.get("predicted") else today_amt
-        diff_ma5 = (base_for_ma5 - ma5_amt) if ma5_amt else None
+        diff_ma5 = (cmp_amt - ma5_amt) if ma5_amt else None
         pct_ma5 = (diff_ma5 / ma5_amt * 100.0) if (diff_ma5 is not None and ma5_amt) else None
         turnover_info = {
             "date": now_cn.date().isoformat(),
             "unit": "亿元",
             "source": "10jqka",
             "today": round(today_amt, 0),
-            "predicted": round(float(ths_turnover["predicted"]), 0) if ths_turnover.get("predicted") else None,
+            "predicted": round(pred_amt, 0) if pred_amt is not None else None,
             "prev": round(float(prev_amt), 0) if prev_amt else None,
             "diff_prev": round(diff_prev, 0) if diff_prev is not None else None,
             "pct_prev": round(pct_prev, 2) if pct_prev is not None else None,

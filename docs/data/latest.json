@@ -140,21 +140,16 @@
       }
     ],
     "market_turnover": {
-      "date": "2026-12-10",
+      "date": "2026-12-11",
       "unit": "亿元",
       "source": "10jqka",
       "today": 4326.0,
-      "prev": 14312.0,
-      "diff_prev": -9986.0,
-      "pct_prev": -69.77,
-      "ma5": 14049.0,
-      "diff_ma5": -9723.0,
-      "pct_ma5": -69.21,
-      "breakdown": {
-        "沪市": 2008.54,
-        "深市": 2328.47,
-        "北交": 0.0
-      },
+      "prev": 16787.0,
+      "diff_prev": 956.0,
+      "pct_prev": 5.7,
+      "ma5": 16541.0,
+      "diff_ma5": 1202.0,
+      "pct_ma5": 7.27,
       "predicted": 17743.0
     },
     "sentiment": {
