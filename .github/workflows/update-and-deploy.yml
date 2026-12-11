@@ -28,10 +28,10 @@ on:
       - main
     paths:
       - 'docs/**'
-      - 'scripts/*.py'
       - '.github/workflows/update-and-deploy.yml'
 
 permissions:
+  actions: read
   contents: write
   pages: write
   id-token: write
@@ -50,12 +50,12 @@ jobs:
     timeout-minutes: 8
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -106,18 +106,33 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout latest main
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
 
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Upload docs artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: docs
 
+      - name: Wait for github-pages artifact metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 12); do
+            COUNT=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=github-pages" --jq '.total_count // 0' 2>/dev/null || echo 0)
+            if [ "$COUNT" -gt 0 ]; then
+              echo "Artifact github-pages is queryable (attempt $i, count=$COUNT)."
+              exit 0
+            fi
+            echo "Waiting for github-pages artifact metadata propagation (attempt $i/12)..."
+            sleep 3
+          done
+          echo "Proceeding to deploy-pages after wait."
+
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
