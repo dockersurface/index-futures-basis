@@ -528,31 +528,66 @@ def _fetch_szse_day_turnover_yi(date_ymd: str) -> float | None:
     return None
 
 
-def _fetch_sina_today_turnover_yi() -> dict[str, float]:
-    """从新浪实时指数行情一次性获取当日沪市/深市/北交成交额（亿元）。"""
+def _fetch_sina_spot_snapshot() -> tuple[dict[str, dict[str, float]], dict[str, float]]:
+    """一次性从新浪实时指数行情获取 6 大核心指数当日实时 OHLC 及沪深京成交额（亿元）。"""
     fn = _resolve_ak("index_zh_spot_sina", "stock_zh_index_spot_sina")
     if fn is None:
-        return {}
+        return {}, {}
     try:
-        df = _retry(lambda: fn(), desc="新浪指数实时行情(成交额)", retries=2)
+        df = _retry(lambda: fn(), desc="新浪指数实时行情(OHLC+成交额)", retries=2)
         if df is None or df.empty:
-            return {}
+            return {}, {}
         code_col = next((c for c in ("代码", "symbol") if c in df.columns), None)
-        amt_col = next((c for c in ("成交额", "amount") if c in df.columns), None)
-        if not code_col or not amt_col:
-            return {}
-        out: dict[str, float] = {}
+        if not code_col:
+            return {}, {}
+
         codes_lower = df[code_col].astype(str).str.lower().str.strip()
-        for label, _, sina_code in TURNOVER_INDICES:
-            matched = df[codes_lower == sina_code.lower()]
-            if not matched.empty:
-                val = _parse_float_any(matched.iloc[0][amt_col])
-                if val is not None and val > 0:
-                    out[label] = round(val / 1e8 if val > 1e6 else val, 2)
-        return out
+        spot_map: dict[str, dict[str, float]] = {}
+
+        close_col = next((c for c in ("最新价", "trade", "close") if c in df.columns), None)
+        pct_col = next((c for c in ("涨跌幅", "changepercent", "pct_chg") if c in df.columns), None)
+        open_col = next((c for c in ("今开", "open") if c in df.columns), None)
+        high_col = next((c for c in ("最高", "high") if c in df.columns), None)
+        low_col = next((c for c in ("最低", "low") if c in df.columns), None)
+        pre_col = next((c for c in ("昨收", "settlement", "pre_close") if c in df.columns), None)
+        amt_col = next((c for c in ("成交额", "amount") if c in df.columns), None)
+
+        if close_col:
+            for _, _, sina_code in CORE_INDICES:
+                matched = df[codes_lower == sina_code.lower()]
+                if matched.empty:
+                    continue
+                row = matched.iloc[0]
+                c_val = _parse_float_any(row[close_col])
+                if c_val is None or c_val <= 0:
+                    continue
+                entry: dict[str, float] = {"close": c_val}
+                for key, col in (
+                    ("pct_chg", pct_col),
+                    ("open", open_col),
+                    ("high", high_col),
+                    ("low", low_col),
+                    ("prev_close", pre_col),
+                ):
+                    if col:
+                        v = _parse_float_any(row[col])
+                        if v is not None:
+                            entry[key] = v
+                spot_map[sina_code.lower()] = entry
+
+        turnover_map: dict[str, float] = {}
+        if amt_col:
+            for label, _, sina_code in TURNOVER_INDICES:
+                matched = df[codes_lower == sina_code.lower()]
+                if not matched.empty:
+                    val = _parse_float_any(matched.iloc[0][amt_col])
+                    if val is not None and val > 0:
+                        turnover_map[label] = round(val / 1e8 if val > 1e6 else val, 2)
+
+        return spot_map, turnover_map
     except Exception as exc:  # noqa: BLE001
-        logger.warning("新浪指数实时成交额获取失败：%s", exc)
-        return {}
+        logger.warning("新浪指数实时行情获取失败：%s", exc)
+        return {}, {}
 
 
 def _load_turnover_cache(cache_path: Path | None) -> dict[str, dict[str, float]]:
@@ -588,11 +623,43 @@ def fetch_core_indices_and_turnover(
     recent_trade_dates: list[dt.date] = []
     latest_date: dt.date | None = None
 
+    # 先一次性拉取新浪实时快照：15:02 即可补全当日收盘 OHLC，避免新浪日线 17:00 才入库导致收盘复盘滞后 1 天
+    sina_spot_map, sina_today = _fetch_sina_spot_snapshot()
+    _sleep(min_delay, max_delay)
+    can_append_today_close = (now_cn.weekday() < 5) and (now_cn.time() >= dt.time(14, 58))
+
     for name, em_code, sina_code in CORE_INDICES:
         df = _fetch_index_daily_df(em_code, sina_code, now_cn)
         _sleep(min_delay, max_delay)
         if df is None or df.empty:
             continue
+
+        # 若已收盘且历史日线滞后于今天，用新浪实时 15:00 OHLC 补齐当日 K 线（通过 昨收==前日收盘 校验，节假日不会误补）
+        spot_bar = sina_spot_map.get(sina_code.lower())
+        if can_append_today_close and spot_bar and df["date"].iloc[-1] < now_cn.date():
+            last_close = float(df["close"].iloc[-1])
+            prev_close = spot_bar.get("prev_close")
+            is_new_trade_day = (
+                prev_close is not None
+                and abs(prev_close - last_close) <= max(0.5, last_close * 0.002)
+                and (
+                    abs(spot_bar["close"] - last_close) > 1e-4
+                    or (spot_bar.get("open") is not None and abs(spot_bar["open"] - float(df["open"].iloc[-1])) > 1e-4)
+                )
+            )
+            if is_new_trade_day:
+                new_row = {
+                    "date": now_cn.date(),
+                    "open": spot_bar.get("open", spot_bar["close"]),
+                    "close": spot_bar["close"],
+                    "high": spot_bar.get("high", spot_bar["close"]),
+                    "low": spot_bar.get("low", spot_bar["close"]),
+                    "pct_chg": spot_bar.get(
+                        "pct_chg",
+                        ((spot_bar["close"] / prev_close - 1.0) * 100.0) if prev_close else None,
+                    ),
+                }
+                df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
 
         cached_dfs[em_code] = df
         df["ma5"] = df["close"].rolling(5).mean()
@@ -668,7 +735,6 @@ def fetch_core_indices_and_turnover(
         else:
             today_d = target_dates[-1] if target_dates else now_cn.date()
         today_k = today_d.isoformat()
-        sina_today = _fetch_sina_today_turnover_yi()
 
         if ths_turnover and ths_turnover.get("today", 0) > 0:
             turnover_source = "10jqka"

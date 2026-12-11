@@ -2,15 +2,16 @@ name: Fetch Basis Data & Deploy Pages
 
 on:
   schedule:
-    # 北京时间 (UTC+8) 交易日盘中错峰每 10 分钟更新（偏移 +2 分钟避开整点/整十分高峰）+ 收盘后兜底
+    # 北京时间 (UTC+8) 交易日盘中错峰每 10 分钟更新（偏移 +2 分钟避开整点高峰）+ 收盘后兜底
+    # 全部使用显式逗号列表避免 range/step 解析兼容问题
     # 上午 09:32, 09:42, 09:52 CST -> 01:32-01:52 UTC
     - cron: '32,42,52 1 * * 1-5'
     # 上午 10:02-10:52 CST -> 02:02-02:52 UTC
-    - cron: '2-59/10 2 * * 1-5'
+    - cron: '2,12,22,32,42,52 2 * * 1-5'
     # 上午 11:02-11:32 CST -> 03:02-03:32 UTC
     - cron: '2,12,22,32 3 * * 1-5'
     # 下午 13:02-14:52 CST -> 05:02-06:52 UTC
-    - cron: '2-59/10 5-6 * * 1-5'
+    - cron: '2,12,22,32,42,52 5,6 * * 1-5'
     # 下午 15:02, 15:12 及收盘后 15:32 CST -> 07:02, 07:12, 07:32 UTC
     - cron: '2,12,32 7 * * 1-5'
   workflow_dispatch:
@@ -19,6 +20,14 @@ on:
         description: '可选：手动指定基准年月 YYMM（如 2612，留空则按北京时间自动推算）'
         required: false
         default: ''
+      review_mode:
+        description: '复盘采集模式：auto=14:58后全量复盘/盘中仅轻脉搏；always=强制全量复盘；never=跳过复盘'
+        type: choice
+        options:
+          - auto
+          - always
+          - never
+        default: auto
       skip_fetch:
         description: '仅重新部署 GitHub Pages（跳过本次数据抓取）'
         type: boolean
@@ -68,12 +77,9 @@ jobs:
       - name: Fetch basis & post-close market review via akshare
         env:
           MANUAL_MONTH: ${{ inputs.month || '' }}
-          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REVIEW_MODE: ${{ inputs.review_mode || 'auto' }}
         run: |
-          REVIEW_MODE="auto"
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            REVIEW_MODE="always"
-          fi
+          REVIEW_MODE="${INPUT_REVIEW_MODE:-auto}"
           if [ -n "$MANUAL_MONTH" ]; then
             python scripts/fetch_basis.py --month "$MANUAL_MONTH" --review-mode "$REVIEW_MODE"
           else
