@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-11 09:52:43",
+  "updated_at": "2026-12-11 15:56:59",
   "input_month": 2612,
   "near_contracts": {
     "IH": "IH2612",
@@ -8,18 +8,25 @@
     "IM": "IM2612"
   },
   "latest_spot": {
-    "IH": 2786.87,
-    "IF": 3961.36,
-    "IC": 6444.82,
-    "IM": 6070.41
+    "IH": 2799.54,
+    "IF": 3989.75,
+    "IC": 6486.88,
+    "IM": 6135.91
   },
   "latest_basis": {
-    "IH": -11.72,
-    "IF": -21.72,
-    "IC": -32.86,
-    "IM": -25.4
+    "IH": -6.54,
+    "IF": -8.35,
+    "IC": 0.92,
+    "IM": 7.09
   },
   "close_1500_basis_5d": [
+    {
+      "date": "2026-12-11",
+      "IH": -6.54,
+      "IF": -8.35,
+      "IC": 0.92,
+      "IM": 7.09
+    },
     {
       "date": "2026-12-10",
       "IH": -8.24,
@@ -47,17 +54,10 @@
       "IF": -20.11,
       "IC": -26.34,
       "IM": -19.65
-    },
-    {
-      "date": "2026-12-04",
-      "IH": -23.3,
-      "IF": -37.39,
-      "IC": -56.24,
-      "IM": -44.4
     }
   ],
   "market_review": {
-    "captured_at": "2026-12-11 09:52:43",
+    "captured_at": "2026-12-11 15:56:59",
     "trade_date": "2026-12-10",
     "core_indices": [
       {
@@ -143,23 +143,28 @@
       "date": "2026-12-11",
       "unit": "亿元",
       "source": "10jqka",
-      "today": 4326.0,
+      "today": 17247.0,
       "prev": 16787.0,
-      "diff_prev": 956.0,
-      "pct_prev": 5.7,
-      "ma5": 16541.0,
-      "diff_ma5": 1202.0,
-      "pct_ma5": 7.27,
-      "predicted": 17743.0
+      "diff_prev": 461.0,
+      "pct_prev": 2.74,
+      "ma5": 15940.0,
+      "diff_ma5": 1307.0,
+      "pct_ma5": 8.2,
+      "breakdown": {
+        "沪市": 8518.78,
+        "深市": 8623.35,
+        "北交": 105.03
+      },
+      "predicted": 17247.0
     },
     "sentiment": {
       "date": "2026-12-10",
-      "up": 1212,
-      "down": 4156,
-      "flat": 211,
-      "up_ratio": 21.72,
-      "ths_limit_up": 31,
-      "ths_limit_down": 6,
+      "up": 2924,
+      "down": 2479,
+      "flat": 176,
+      "up_ratio": 52.41,
+      "ths_limit_up": 61,
+      "ths_limit_down": 12,
       "breadth_source": "10jqka",
       "zt_non_st": 59,
       "max_consecutive": 4,
@@ -169,9 +174,9 @@
       "seal_rate": 66.29
     },
     "hk_snapshot": {
-      "hsi_pct": -2.18,
-      "hstech_pct": -2.57,
-      "southbound_net_inflow": 22.5,
+      "hsi_pct": -0.91,
+      "hstech_pct": 0.39,
+      "southbound_net_inflow": 78.87,
       "southbound_unit": "亿港元"
     }
   }
