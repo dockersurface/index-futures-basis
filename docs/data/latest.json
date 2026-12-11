@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-10 18:41:00",
+  "updated_at": "2026-12-11 09:52:43",
   "input_month": 2612,
   "near_contracts": {
     "IH": "IH2612",
@@ -8,16 +8,16 @@
     "IM": "IM2612"
   },
   "latest_spot": {
-    "IH": 2822.84,
-    "IF": 4016.95,
-    "IC": 6561.45,
-    "IM": 6188.1
+    "IH": 2786.87,
+    "IF": 3961.36,
+    "IC": 6444.82,
+    "IM": 6070.41
   },
   "latest_basis": {
-    "IH": -8.24,
-    "IF": -10.35,
-    "IC": -20.45,
-    "IM": -16.1
+    "IH": -11.72,
+    "IF": -21.72,
+    "IC": -32.86,
+    "IM": -25.4
   },
   "close_1500_basis_5d": [
     {
@@ -57,7 +57,7 @@
     }
   ],
   "market_review": {
-    "captured_at": "2026-12-10 18:41:00",
+    "captured_at": "2026-12-11 09:52:43",
     "trade_date": "2026-12-10",
     "core_indices": [
       {
@@ -143,27 +143,27 @@
       "date": "2026-12-10",
       "unit": "亿元",
       "source": "10jqka",
-      "today": 16787.0,
+      "today": 4326.0,
       "prev": 14312.0,
-      "diff_prev": 2474.0,
-      "pct_prev": 17.29,
-      "ma5": 16541.0,
-      "diff_ma5": 246.0,
-      "pct_ma5": 1.49,
+      "diff_prev": -9986.0,
+      "pct_prev": -69.77,
+      "ma5": 14049.0,
+      "diff_ma5": -9723.0,
+      "pct_ma5": -69.21,
       "breakdown": {
-        "沪市": 8037.81,
-        "深市": 8634.95,
-        "北交": 113.78
+        "沪市": 2008.54,
+        "深市": 2328.47,
+        "北交": 0.0
       },
-      "predicted": 16787.0
+      "predicted": 17743.0
     },
     "sentiment": {
       "date": "2026-12-10",
-      "up": 4671,
-      "down": 786,
-      "flat": 123,
-      "up_ratio": 83.71,
-      "ths_limit_up": 60,
+      "up": 1212,
+      "down": 4156,
+      "flat": 211,
+      "up_ratio": 21.72,
+      "ths_limit_up": 31,
       "ths_limit_down": 6,
       "breadth_source": "10jqka",
       "zt_non_st": 59,
@@ -174,9 +174,9 @@
       "seal_rate": 66.29
     },
     "hk_snapshot": {
-      "hsi_pct": -0.08,
-      "hstech_pct": 0.74,
-      "southbound_net_inflow": -18.13,
+      "hsi_pct": -2.18,
+      "hstech_pct": -2.57,
+      "southbound_net_inflow": 22.5,
       "southbound_unit": "亿港元"
     }
   }
