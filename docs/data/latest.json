@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-15 05:58:40",
+  "updated_at": "2026-12-15 11:02:51",
   "input_month": 2612,
   "near_contracts": {
     "IH": "IH2612",
@@ -8,16 +8,16 @@
     "IM": "IM2612"
   },
   "latest_spot": {
-    "IH": 2795.67,
-    "IF": 3998.26,
-    "IC": 6522.5,
-    "IM": 6173.74
+    "IH": 2785.26,
+    "IF": 3984.96,
+    "IC": 6537.2,
+    "IM": 6155.51
   },
   "latest_basis": {
-    "IH": -7.87,
-    "IF": -8.45,
-    "IC": -9.5,
-    "IM": -6.14
+    "IH": -4.93,
+    "IF": -6.65,
+    "IC": -6.7,
+    "IM": -0.85
   },
   "close_1500_basis_5d": [
     {
@@ -56,6 +56,21 @@
       "IM": -3.06
     }
   ],
+  "intraday_pulse": {
+    "captured_at": "2026-12-15 11:02:51",
+    "source": "10jqka",
+    "turnover_today": 7649.0,
+    "turnover_predicted": 12578.0,
+    "turnover_prev": 14990.0,
+    "turnover_diff": -1467.0,
+    "turnover_change_pct": -16.09,
+    "up": 1613,
+    "down": 3820,
+    "flat": 145,
+    "up_ratio": 28.92,
+    "limit_up": 30,
+    "limit_down": 27
+  },
   "market_review": {
     "captured_at": "2026-12-14 16:00:01",
     "trade_date": "2026-12-14",
