@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""抓取 A 股四大股指期货（IH/IF/IC/IM）与对应现货指数 1 分钟数据及近 5 日 15:00 收盘期差。
+"""抓取 A 股四大股指期货（IH/IF/IC/IM）与对应现货指数日线及近 5 日收盘期差。
 
-数据接口（自动兼容 AKShare 1.20.45+ 新接口名与旧版接口名）：
-- 期货 1 分钟行情：ak.futures_zh_min_sina（旧名 futures_zh_minute_sina）
-- 期货日线行情：ak.futures_zh_daily_sina
-- 现货 1 分钟行情：ak.index_zh_hist_min_em（旧名 index_zh_a_hist_min_em），超时回退 ak.stock_zh_a_hist_min_sina
-- 现货日线行情：ak.index_zh_hist_em（旧名 index_zh_a_hist），超时回退 ak.index_zh_daily_sina
+数据接口：
+- 期货日线行情：Fuyao fuyao-futures MCP 的 get_futures_prices_daily
+- 现货最新快照与日线：Fuyao fuyao-a-share-index MCP 的指数行情工具
 
 输出文件：
 - docs/data/basis.json            供静态网页与 Streamlit 读取的结构化数据
-- docs/data/basis_latest.csv      最近两日 1 分钟对齐期差 CSV
+- docs/data/basis_latest.csv      最近 10 个交易日日线对齐期差 CSV
 - docs/data/basis_daily_1500.csv  近 5 个交易日 15:00 收盘期差对比 CSV
 """
 
@@ -20,14 +18,16 @@ import calendar
 import datetime as dt
 import json
 import logging
+import os
 import random
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import akshare as ak
 import pandas as pd
 
 CN_TZ = ZoneInfo("Asia/Shanghai")
@@ -46,11 +46,11 @@ INDEX_NAME_MAP: dict[str, str] = {
     "000852": "中证1000",
 }
 
-SINA_SPOT_SYMBOL_MAP: dict[str, str] = {
-    "000016": "sh000016",
-    "000300": "sh000300",
-    "000905": "sh000905",
-    "000852": "sh000852",
+INDEX_THSCODE_MAP: dict[str, str] = {
+    "000016": "000016.SH",
+    "000300": "000300.SH",
+    "000905": "000905.SH",
+    "000852": "000852.SH",
 }
 
 CONTRACT_ROLES = ("当月", "次月", "季月")
@@ -110,18 +110,10 @@ def update_futures_contracts(input_month: int) -> dict[str, list[str]]:
     return futures_dict
 
 
-def get_last_two_dates(timestamps: list[pd.DatetimeIndex]) -> list[dt.date]:
-    """从多个时间索引中提取最近两个交易日。"""
-    unique_dates: set[dt.date] = set()
-    for idx in timestamps:
-        if len(idx) > 0:
-            unique_dates.update(idx.date)
-    sorted_dates = sorted(unique_dates)
-    return sorted_dates[-2:] if len(sorted_dates) >= 2 else sorted_dates
-
-
 DEFAULT_MIN_DELAY = 1.2
 DEFAULT_MAX_DELAY = 2.5
+DEFAULT_FUTURES_MCP_URL = "https://fuyao.aicubes.cn/mcp/futures"
+DEFAULT_INDEX_MCP_URL = "https://fuyao.aicubes.cn/mcp/a-share-index"
 
 
 def polite_sleep(min_delay: float = DEFAULT_MIN_DELAY, max_delay: float = DEFAULT_MAX_DELAY) -> None:
@@ -130,15 +122,6 @@ def polite_sleep(min_delay: float = DEFAULT_MIN_DELAY, max_delay: float = DEFAUL
     high = max(low, max_delay)
     if high > 0:
         time.sleep(random.uniform(low, high))
-
-
-def resolve_ak_func(*names: str):
-    """优先使用 AKShare 1.20.45+ 新接口名，同时兼容旧版接口名。"""
-    for name in names:
-        fn = getattr(ak, name, None)
-        if callable(fn):
-            return fn
-    raise AttributeError(f"akshare 中未找到以下任一接口：{', '.join(names)}")
 
 
 def retry_call(fn, desc: str, retries: int = 3, base_delay: float = 2.0):
@@ -161,226 +144,207 @@ def retry_call(fn, desc: str, retries: int = 3, base_delay: float = 2.0):
     raise last_exc
 
 
-def fetch_futures_minute(contract: str) -> pd.Series | None:
-    """获取单个期货合约 1 分钟收盘价序列（兼容 AKShare 1.20.45+ futures_zh_min_sina）。"""
-    fn = resolve_ak_func("futures_zh_min_sina", "futures_zh_minute_sina")
-    try:
-        df = retry_call(
-            lambda: fn(symbol=contract, period="1"),
-            desc=f"期货 {contract}",
-        )
-    except Exception:  # noqa: BLE001
-        return None
+class FuyaoMCPClient:
+    """调用托管的 Fuyao MCP 服务并解包工具响应。"""
 
-    if df is None or df.empty:
-        logger.warning("期货 %s 返回数据为空", contract)
-        return None
-
-    ts_col = next((c for c in ("datetime", "时间", "day") if c in df.columns), None)
-    close_col = next((c for c in ("close", "收盘") if c in df.columns), None)
-    if not ts_col or not close_col:
-        logger.warning("期货 %s 缺少必要列，实际列为：%s", contract, list(df.columns))
-        return None
-
-    series = pd.Series(
-        pd.to_numeric(df[close_col], errors="coerce").values,
-        index=pd.to_datetime(df[ts_col]),
-        name=contract,
-    ).dropna()
-    series = series[~series.index.duplicated(keep="last")].sort_index()
-    return series
-
-
-_EM_PUSH2_BLOCKED = False
-
-
-def _mark_push2_if_blocked(exc: Exception) -> None:
-    global _EM_PUSH2_BLOCKED
-    msg = str(exc)
-    if any(k in msg for k in ("push2", "限流", "RemoteDisconnected", "Connection aborted", "ConnectionResetError")):
-        if not _EM_PUSH2_BLOCKED:
-            logger.warning("检测到东财 push2 限流/断连，本次运行启用熔断，后续现货直接走新浪接口")
-        _EM_PUSH2_BLOCKED = True
-
-
-def fetch_spot_minute(spot_code: str, last_two_dates: list[dt.date]) -> pd.Series | None:
-    """获取现货指数 1 分钟收盘价（优先东财 index_zh_hist_min_em，限流立即熔断回退新浪 stock_zh_a_hist_min_sina）。"""
-    start_dt = last_two_dates[0].strftime("%Y-%m-%d 00:00:00")
-    end_dt = last_two_dates[-1].strftime("%Y-%m-%d 23:59:59")
-
-    # 1. 主接口：东方财富（1.20.45+ 更名为 index_zh_hist_min_em；单次失败若触发 push2 限流立即熔断）
-    if not _EM_PUSH2_BLOCKED:
-        try:
-            em_fn = resolve_ak_func("index_zh_hist_min_em", "index_zh_a_hist_min_em")
-            df_spot = retry_call(
-                lambda: em_fn(
-                    symbol=spot_code, period="1", start_date=start_dt, end_date=end_dt
-                ),
-                desc=f"现货(东财) {spot_code}",
-                retries=1,
-                base_delay=2.0,
+    def __init__(self, api_key: str | None = None, endpoint: str | None = None) -> None:
+        self.api_key = (api_key or os.getenv("FUYAO_API_KEY") or os.getenv("FUYAO_PROJECT_MCP_API_KEY") or "").strip()
+        if not self.api_key:
+            raise RuntimeError(
+                "缺少 Fuyao API Key。请设置环境变量 FUYAO_API_KEY，"
+                "GitHub Actions 请添加同名 Repository secret。"
             )
-            if df_spot is not None and not df_spot.empty:
-                ts_col = next((c for c in ("时间", "datetime", "day") if c in df_spot.columns), None)
-                close_col = next((c for c in ("收盘", "close") if c in df_spot.columns), None)
-                if ts_col and close_col:
-                    series = pd.Series(
-                        pd.to_numeric(df_spot[close_col], errors="coerce").values,
-                        index=pd.to_datetime(df_spot[ts_col]),
-                        name=spot_code,
-                    ).dropna()
-                    series = series[~series.index.duplicated(keep="last")].sort_index()
-                    if not series.empty:
-                        return series
-        except Exception as exc:  # noqa: BLE001
-            _mark_push2_if_blocked(exc)
-            logger.warning("现货(东财) %s 获取失败，切换新浪回退接口：%s", spot_code, exc)
+        self.endpoint = endpoint or os.getenv("FUYAO_FUTURES_MCP_URL", DEFAULT_FUTURES_MCP_URL)
+        self.timeout = float(os.getenv("FUYAO_MCP_TIMEOUT", "30"))
+        self.session_id: str | None = None
+        self._initialized = False
+        self._next_request_id = 1
 
-    # 2. 回退接口：新浪分钟数据（1.20.45+ 更名为 stock_zh_a_hist_min_sina）
-    sina_symbol = SINA_SPOT_SYMBOL_MAP.get(spot_code)
-    if not sina_symbol:
-        return None
+    def _post(self, payload: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "X-api-key": self.api_key,
+        }
+        if payload.get("method") != "initialize":
+            headers["MCP-Protocol-Version"] = "2024-11-05"
+            if self.session_id:
+                headers["Mcp-Session-Id"] = self.session_id
 
-    try:
-        sina_fn = resolve_ak_func("stock_zh_a_hist_min_sina", "stock_zh_a_minute")
-        df_fb = retry_call(
-            lambda: sina_fn(symbol=sina_symbol, period="1"),
-            desc=f"现货(新浪回退) {sina_symbol}",
-            retries=2,
-            base_delay=2.0,
+        request = urllib.request.Request(
+            self.endpoint,
+            data=body,
+            headers=headers,
+            method="POST",
         )
-        if df_fb is not None and not df_fb.empty:
-            ts_col = next((c for c in ("day", "datetime", "时间") if c in df_fb.columns), None)
-            close_col = next((c for c in ("close", "收盘") if c in df_fb.columns), None)
-            if ts_col and close_col:
-                series = pd.Series(
-                    pd.to_numeric(df_fb[close_col], errors="coerce").values,
-                    index=pd.to_datetime(df_fb[ts_col]),
-                    name=spot_code,
-                ).dropna()
-                series = series[~series.index.duplicated(keep="last")].sort_index()
-                date_set = set(last_two_dates)
-                series = series[[d in date_set for d in series.index.date]]
-                if not series.empty:
-                    logger.info("现货(新浪回退) %s 获取成功，共 %d 条", sina_symbol, len(series))
-                    return series
-    except Exception as exc:  # noqa: BLE001
-        logger.error("现货(新浪回退) %s 也失败：%s", sina_symbol, exc)
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                response_body = response.read().decode("utf-8")
+                session_id = response.headers.get("Mcp-Session-Id")
+        except urllib.error.HTTPError as exc:
+            details = exc.read().decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(f"Fuyao MCP HTTP {exc.code}: {details}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise RuntimeError(f"Fuyao MCP 请求失败：{exc}") from exc
 
-    return None
+        try:
+            parsed = json.loads(response_body) if response_body else {}
+        except json.JSONDecodeError:
+            data_lines = [
+                line[5:].strip()
+                for line in response_body.splitlines()
+                if line.startswith("data:") and line[5:].strip() not in ("", "[DONE]")
+            ]
+            if not data_lines:
+                raise RuntimeError("Fuyao MCP 返回了无法解析的响应")
+            parsed = json.loads(data_lines[-1])
+        if not isinstance(parsed, dict):
+            raise RuntimeError("Fuyao MCP 响应格式无效")
+        return parsed, session_id
+
+    def initialize(self) -> None:
+        if self._initialized:
+            return
+        response, self.session_id = self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self._next_request_id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "index-futures-basis", "version": "1.0.0"},
+                },
+            }
+        )
+        self._next_request_id += 1
+        if response.get("error"):
+            raise RuntimeError(f"Fuyao MCP 初始化失败：{response['error']}")
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self._initialized = True
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        self.initialize()
+        response, session_id = self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self._next_request_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+        self._next_request_id += 1
+        if session_id:
+            self.session_id = session_id
+        if response.get("error"):
+            raise RuntimeError(f"Fuyao MCP 工具 {name} 调用失败：{response['error']}")
+
+        result = response.get("result") or {}
+        if result.get("isError"):
+            details = "; ".join(
+                item.get("text", "") for item in result.get("content", []) if item.get("type") == "text"
+            )
+            raise RuntimeError(f"Fuyao MCP 工具 {name} 调用失败：{details or '未知错误'}")
+        text_content = next(
+            (item.get("text") for item in result.get("content", []) if item.get("type") == "text"),
+            None,
+        )
+        if not isinstance(text_content, str):
+            raise RuntimeError(f"Fuyao MCP 工具 {name} 没有返回文本数据")
+        try:
+            envelope = json.loads(text_content)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Fuyao MCP 工具 {name} 返回了无效 JSON") from exc
+        if envelope.get("code") != 0:
+            raise RuntimeError(
+                f"Fuyao MCP 工具 {name} 业务错误 code={envelope.get('code')} "
+                f"message={envelope.get('message')} request_id={envelope.get('request_id')}"
+            )
+        data = envelope.get("data")
+        return data if isinstance(data, dict) else {}
+
+
+def futures_thscode(contract: str) -> str:
+    """为 IH/IF/IC/IM 合约补上中金所同花顺市场后缀。"""
+    return contract if "." in contract else f"{contract}.CFE"
 
 
 DAILY_COMPARE_DAYS = 5
 
 
-def extract_minute_1500(series: pd.Series | None) -> dict[dt.date, float]:
-    """从 1 分钟序列中提取每个交易日 15:00（14:55~15:00 最后一根）收盘价。"""
-    if series is None or series.empty:
-        return {}
-    result: dict[dt.date, float] = {}
-    for trade_date, group in series.groupby(series.index.date):
-        near_close = group[
-            (group.index.time >= dt.time(14, 55)) & (group.index.time <= dt.time(15, 0))
-        ]
-        if not near_close.empty:
-            result[trade_date] = round(float(near_close.iloc[-1]), 2)
-    return result
-
-
-def fetch_futures_daily_close(contract: str) -> dict[dt.date, float]:
-    """当 1 分钟行情不足 5 个交易日时，拉取新浪期货日线收盘价（中金所股指期货 15:00 收盘）。"""
+def fetch_futures_daily_close(
+    contract: str,
+    mcp: FuyaoMCPClient,
+) -> dict[dt.date, float]:
+    """通过 Fuyao MCP 获取近期日 K 收盘价，用于 15:00 期差对比。"""
     try:
-        fn = resolve_ak_func("futures_zh_daily_sina")
-        df = retry_call(
-            lambda: fn(symbol=contract),
-            desc=f"期货日线 {contract}",
-            retries=2,
+        data = retry_call(
+            lambda: mcp.call_tool(
+                "get_futures_prices_daily",
+                {"thscode": futures_thscode(contract)},
+            ),
+            desc=f"期货日线 MCP {contract}",
+            retries=3,
             base_delay=2.0,
         )
-    except Exception:  # noqa: BLE001
-        return {}
-
-    if df is None or df.empty:
-        return {}
-
-    date_col = next((c for c in ("date", "日期") if c in df.columns), None)
-    close_col = next((c for c in ("close", "收盘") if c in df.columns), None)
-    if not date_col or not close_col:
-        return {}
-
-    sub = df.tail(15)
-    dates = pd.to_datetime(sub[date_col], errors="coerce")
-    closes = pd.to_numeric(sub[close_col], errors="coerce")
-    result: dict[dt.date, float] = {}
-    for d, c in zip(dates, closes):
-        if pd.notna(d) and pd.notna(c):
-            result[d.date()] = round(float(c), 2)
-    return result
-
-
-def fetch_spot_daily_close(spot_code: str, now_cn: dt.datetime) -> dict[dt.date, float]:
-    """拉取现货指数近 25 个自然日的日线收盘价（15:00 收盘），优先东财、限流立即熔断回退新浪。"""
-    start_ymd = (now_cn.date() - dt.timedelta(days=25)).strftime("%Y%m%d")
-    end_ymd = now_cn.date().strftime("%Y%m%d")
-
-    # 1. 主接口：东方财富日线（1.20.45+ 更名为 index_zh_hist_em）
-    if not _EM_PUSH2_BLOCKED:
-        try:
-            em_fn = resolve_ak_func("index_zh_hist_em", "index_zh_a_hist")
-            df = retry_call(
-                lambda: em_fn(
-                    symbol=spot_code, period="daily", start_date=start_ymd, end_date=end_ymd
-                ),
-                desc=f"现货日线(东财) {spot_code}",
-                retries=1,
-                base_delay=2.0,
-            )
-            if df is not None and not df.empty:
-                date_col = next((c for c in ("日期", "date") if c in df.columns), None)
-                close_col = next((c for c in ("收盘", "close") if c in df.columns), None)
-                if date_col and close_col:
-                    dates = pd.to_datetime(df[date_col], errors="coerce")
-                    closes = pd.to_numeric(df[close_col], errors="coerce")
-                    result = {
-                        d.date(): round(float(c), 2)
-                        for d, c in zip(dates, closes)
-                        if pd.notna(d) and pd.notna(c)
-                    }
-                    if result:
-                        return result
-        except Exception as exc:  # noqa: BLE001
-            _mark_push2_if_blocked(exc)
-            logger.warning("现货日线(东财) %s 获取失败，切换新浪日线回退：%s", spot_code, exc)
-
-    # 2. 回退接口：新浪指数日线（1.20.45+ 更名为 index_zh_daily_sina）
-    sina_symbol = SINA_SPOT_SYMBOL_MAP.get(spot_code)
-    if not sina_symbol:
-        return {}
-
-    try:
-        sina_fn = resolve_ak_func("index_zh_daily_sina", "stock_zh_index_daily")
-        df_fb = retry_call(
-            lambda: sina_fn(symbol=sina_symbol),
-            desc=f"现货日线(新浪回退) {sina_symbol}",
-            retries=2,
-            base_delay=2.0,
-        )
-        if df_fb is not None and not df_fb.empty:
-            date_col = next((c for c in ("date", "日期") if c in df_fb.columns), None)
-            close_col = next((c for c in ("close", "收盘") if c in df_fb.columns), None)
-            if date_col and close_col:
-                sub = df_fb.tail(15)
-                dates = pd.to_datetime(sub[date_col], errors="coerce")
-                closes = pd.to_numeric(sub[close_col], errors="coerce")
-                return {
-                    d.date(): round(float(c), 2)
-                    for d, c in zip(dates, closes)
-                    if pd.notna(d) and pd.notna(c)
-                }
     except Exception as exc:  # noqa: BLE001
-        logger.error("现货日线(新浪回退) %s 也失败：%s", sina_symbol, exc)
+        logger.warning("期货日线 MCP %s 获取失败：%s", contract, exc)
+        return {}
 
-    return {}
+    result: dict[dt.date, float] = {}
+    for item in data.get("item") or []:
+        timestamp = item.get("date_ms", item.get("timestamp"))
+        close = pd.to_numeric(item.get("close_price"), errors="coerce")
+        if timestamp is None or pd.isna(close):
+            continue
+        trade_date = pd.to_datetime(timestamp, unit="ms", utc=True).tz_convert(CN_TZ).date()
+        result[trade_date] = round(float(close), 2)
+    return result
+
+
+def _daily_close_map(items: list[dict[str, Any]]) -> dict[dt.date, float]:
+    result: dict[dt.date, float] = {}
+    for item in items:
+        timestamp = item.get("date_ms", item.get("timestamp"))
+        close = pd.to_numeric(item.get("close_price"), errors="coerce")
+        if timestamp is None or pd.isna(close):
+            continue
+        trade_date = pd.to_datetime(timestamp, unit="ms", utc=True).tz_convert(CN_TZ).date()
+        result[trade_date] = round(float(close), 2)
+    return result
+
+
+def fetch_spot_daily_closes(
+    spot_codes: list[str],
+    mcp: FuyaoMCPClient,
+    now_cn: dt.datetime,
+    min_delay: float = DEFAULT_MIN_DELAY,
+    max_delay: float = DEFAULT_MAX_DELAY,
+) -> dict[str, dict[dt.date, float]]:
+    """逐个调用当前已授权的指数历史日线 MCP 工具。"""
+    start = dt.datetime.combine(now_cn.date() - dt.timedelta(days=25), dt.time.min, CN_TZ)
+    end = now_cn
+    result: dict[str, dict[dt.date, float]] = {}
+    for index, spot_code in enumerate(spot_codes):
+        data = retry_call(
+            lambda code=spot_code: mcp.call_tool(
+                "get_a_share_index_prices_historical",
+                {
+                    "thscode": INDEX_THSCODE_MAP[code],
+                    "interval": "1d",
+                    "start": int(start.timestamp() * 1000),
+                    "end": int(end.timestamp() * 1000),
+                },
+            ),
+            desc=f"指数历史日线 MCP {INDEX_NAME_MAP[spot_code]}",
+            retries=3,
+            base_delay=2.0,
+        )
+        result[spot_code] = _daily_close_map(data.get("item") or [])
+        if index < len(spot_codes) - 1:
+            polite_sleep(min_delay, max_delay)
+    return result
 
 
 def build_payload(
@@ -389,228 +353,214 @@ def build_payload(
     min_delay: float = DEFAULT_MIN_DELAY,
     max_delay: float = DEFAULT_MAX_DELAY,
 ) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame]:
-    """执行完整抓取流程，返回 JSON payload 与扁平 CSV DataFrame。"""
+    """使用 Fuyao MCP 日线行情构建四组指数期差和收盘对比数据。"""
     futures_dict = update_futures_contracts(input_month)
-    logger.info(
-        "基准月份=%d，请求随机间隔=%.1f~%.1fs，目标合约：%s",
-        input_month,
-        min_delay,
-        max_delay,
-        futures_dict,
+    futures_mcp = FuyaoMCPClient()
+    index_mcp = FuyaoMCPClient(
+        endpoint=os.getenv("FUYAO_INDEX_MCP_URL", DEFAULT_INDEX_MCP_URL)
     )
+    spot_codes = list(futures_dict)
 
-    # 1. 一次性拉取全部期货合约（避免原脚本重复拉取两遍）
-    raw_futures: dict[str, pd.Series] = {}
-    all_contracts = [c for contracts in futures_dict.values() for c in contracts]
-    for i, contract in enumerate(all_contracts):
-        s = fetch_futures_minute(contract)
-        if s is not None and not s.empty:
-            raw_futures[contract] = s
-            logger.info("期货 %s 获取成功：%d 条（%s ~ %s）", contract, len(s), s.index[0], s.index[-1])
-        if i < len(all_contracts) - 1:
+    snapshot_data = retry_call(
+        lambda: index_mcp.call_tool(
+            "get_a_share_index_prices_snapshot",
+            {"thscodes": ",".join(INDEX_THSCODE_MAP[code] for code in spot_codes)},
+        ),
+        desc="指数行情快照 MCP",
+        retries=3,
+        base_delay=2.0,
+    )
+    spot_snapshots = {
+        item.get("thscode"): item
+        for item in snapshot_data.get("item") or []
+        if item.get("thscode")
+    }
+    snapshot_timestamp = snapshot_data.get("timestamp")
+
+    end = now_cn
+    start = dt.datetime.combine(now_cn.date() - dt.timedelta(days=25), dt.time.min, CN_TZ)
+    spot_daily_map: dict[str, dict[dt.date, float]] = {}
+    for index, spot_code in enumerate(spot_codes):
+        data = retry_call(
+            lambda code=spot_code: index_mcp.call_tool(
+                "get_a_share_index_prices_historical",
+                {
+                    "thscode": INDEX_THSCODE_MAP[code],
+                    "interval": "1d",
+                    "start": int(start.timestamp() * 1000),
+                    "end": int(end.timestamp() * 1000),
+                },
+            ),
+            desc=f"指数历史日线 MCP {INDEX_NAME_MAP[spot_code]}",
+            retries=3,
+            base_delay=2.0,
+        )
+        spot_daily_map[spot_code] = _daily_close_map(data.get("item") or [])
+        if index < len(spot_codes) - 1:
             polite_sleep(min_delay, max_delay)
 
-    if not raw_futures:
-        raise RuntimeError("未能获取到任何期货合约数据，终止更新以保护已有数据。")
-
-    last_two_dates = get_last_two_dates([s.index for s in raw_futures.values()])
-    if not last_two_dates:
-        raise RuntimeError("无法提取有效交易日期。")
-    logger.info("提取最新交易日：%s", [d.isoformat() for d in last_two_dates])
-
-    date_set = set(last_two_dates)
-
-    # 2. 按最新两天过滤期货数据
-    filtered_futures: dict[str, pd.Series] = {}
-    for contract, s in raw_futures.items():
-        mask = [d in date_set for d in s.index.date]
-        sub = s.loc[mask]
-        if not sub.empty:
-            filtered_futures[contract] = sub
-
-    # 3. 拉取现货 1 分钟数据（在期货与现货阶段之间先做一次随机间隔）
-    polite_sleep(min_delay, max_delay)
-    spot_data: dict[str, pd.Series] = {}
-    spot_codes = list(futures_dict.keys())
-    for i, spot_code in enumerate(spot_codes):
-        s = fetch_spot_minute(spot_code, last_two_dates)
-        if s is not None and not s.empty:
-            spot_data[spot_code] = s
-            logger.info("现货 %s (%s) 获取成功：%d 条", spot_code, INDEX_NAME_MAP[spot_code], len(s))
-        if i < len(spot_codes) - 1:
+    all_contracts = [contract for contracts in futures_dict.values() for contract in contracts]
+    futures_daily_map: dict[str, dict[dt.date, float]] = {}
+    for index, contract in enumerate(all_contracts):
+        futures_daily_map[contract] = fetch_futures_daily_close(contract, futures_mcp)
+        if index < len(all_contracts) - 1:
             polite_sleep(min_delay, max_delay)
 
-    if not spot_data:
-        raise RuntimeError("未能获取到任何现货指数数据，终止更新以保护已有数据。")
+    if not any(futures_daily_map.values()):
+        raise RuntimeError("Fuyao MCP 未返回可用的期货日线数据，终止更新以保护已有数据。")
+    if not any(spot_daily_map.values()):
+        raise RuntimeError("Fuyao MCP 未返回可用的指数历史日线数据，终止更新以保护已有数据。")
 
-    # 3.5 构建近 5 个交易日 15:00 收盘价（优先复用已抓取的 1 分钟 15:00 点，不足 5 天时补拉日线）
     is_after_close = now_cn.time() >= dt.time(15, 0)
 
-    def filter_eligible_dates(price_map: dict[dt.date, float], minute_map: dict[dt.date, float]) -> dict[dt.date, float]:
-        merged = {
-            d: v
-            for d, v in price_map.items()
-            if d < now_cn.date() or (d == now_cn.date() and is_after_close)
+    def eligible_prices(prices: dict[dt.date, float]) -> dict[dt.date, float]:
+        return {
+            trade_date: price
+            for trade_date, price in prices.items()
+            if trade_date < now_cn.date() or (trade_date == now_cn.date() and is_after_close)
         }
-        # 1 分钟里真实存在的 15:00 收盘点优先级最高（例如刚过 15:00 日线尚未刷新时）
-        merged.update(minute_map)
-        return merged
 
-    futures_1500_map: dict[str, dict[dt.date, float]] = {}
-    for contract in all_contracts:
-        min_1500 = extract_minute_1500(raw_futures.get(contract))
-        daily_map: dict[dt.date, float] = {}
-        # 若 1 分钟数据不足 5+1 个交易日（多留 1 天算第 1 天的较前日变化），补拉新浪期货日线
-        if len(min_1500) < DAILY_COMPARE_DAYS + 1:
-            polite_sleep(min_delay, max_delay)
-            daily_map = fetch_futures_daily_close(contract)
-        futures_1500_map[contract] = filter_eligible_dates(daily_map, min_1500)
+    futures_daily_map = {
+        contract: eligible_prices(prices) for contract, prices in futures_daily_map.items()
+    }
+    spot_daily_map = {
+        code: eligible_prices(prices) for code, prices in spot_daily_map.items()
+    }
 
-    spot_1500_map: dict[str, dict[dt.date, float]] = {}
-    for spot_code in spot_codes:
-        min_1500 = extract_minute_1500(spot_data.get(spot_code))
-        polite_sleep(min_delay, max_delay)
-        daily_map = fetch_spot_daily_close(spot_code, now_cn)
-        spot_1500_map[spot_code] = filter_eligible_dates(daily_map, min_1500)
+    shared_dates = sorted(
+        {
+            trade_date
+            for spot_code, contracts in futures_dict.items()
+            for contract in contracts
+            for trade_date in (
+                spot_daily_map.get(spot_code, {}).keys()
+                & futures_daily_map.get(contract, {}).keys()
+            )
+        }
+    )
+    if not shared_dates:
+        raise RuntimeError("Fuyao 指数与期货日线没有可对齐的共同交易日期。")
 
-    # 4. 对齐并计算每组期差（futures - spot）
+    trading_dates = shared_dates[-10:]
+    compare_dates = shared_dates[-DAILY_COMPARE_DAYS:]
     groups_payload: list[dict[str, Any]] = []
     csv_rows: list[dict[str, Any]] = []
     daily_csv_rows: list[dict[str, Any]] = []
     total_points = 0
 
     for spot_code, contracts in futures_dict.items():
-        spot_series = spot_data.get(spot_code)
+        spot_daily = spot_daily_map.get(spot_code, {})
+        spot_snapshot = spot_snapshots.get(INDEX_THSCODE_MAP[spot_code], {})
         series_map: dict[str, Any] = {}
         contract_labels = {
-            c: CONTRACT_ROLES[i] if i < len(CONTRACT_ROLES) else f"合约{i + 1}"
-            for i, c in enumerate(contracts)
+            contract: CONTRACT_ROLES[index] if index < len(CONTRACT_ROLES) else f"合约{index + 1}"
+            for index, contract in enumerate(contracts)
         }
-
+        group_dates = sorted(
+            set().union(*(spot_daily.keys() & futures_daily_map.get(contract, {}).keys() for contract in contracts))
+        )[-10:]
         latest_spot: float | None = None
         latest_time: str | None = None
-        if spot_series is not None and not spot_series.empty:
-            latest_spot = round(float(spot_series.iloc[-1]), 2)
-            latest_time = spot_series.index[-1].strftime("%Y-%m-%d %H:%M")
 
         for contract in contracts:
-            fut_series = filtered_futures.get(contract)
-            if spot_series is None or fut_series is None:
-                continue
-
-            aligned = pd.concat(
-                [spot_series.rename("spot"), fut_series.rename("fut")], axis=1
-            ).dropna()
-            if aligned.empty:
-                continue
-
-            aligned["basis"] = aligned["fut"] - aligned["spot"]
-            points = [
-                [
-                    ts.strftime("%Y-%m-%d %H:%M"),
-                    round(float(row.spot), 2),
-                    round(float(row.fut), 2),
-                    round(float(row.basis), 2),
-                ]
-                for ts, row in aligned.iterrows()
-            ]
-            total_points += len(points)
-
-            basis_vals = aligned["basis"]
-            series_map[contract] = {
-                "role": contract_labels[contract],
-                "latest_time": points[-1][0],
-                "latest_spot": points[-1][1],
-                "latest_futures": points[-1][2],
-                "latest_basis": points[-1][3],
-                "stats": {
-                    "max": round(float(basis_vals.max()), 2),
-                    "min": round(float(basis_vals.min()), 2),
-                    "mean": round(float(basis_vals.mean()), 2),
-                    "count": len(points),
-                },
-                "points": points,
-            }
-
-            for ts_str, sp, ft, bs in points:
+            futures_daily = futures_daily_map.get(contract, {})
+            dates = sorted(spot_daily.keys() & futures_daily.keys())[-10:]
+            points: list[list[Any]] = []
+            for trade_date in dates:
+                spot_close = spot_daily[trade_date]
+                futures_close = futures_daily[trade_date]
+                basis = round(futures_close - spot_close, 2)
+                timestamp = f"{trade_date.isoformat()} 15:00"
+                points.append([timestamp, spot_close, futures_close, basis])
                 csv_rows.append(
                     {
-                        "timestamp": ts_str,
+                        "timestamp": timestamp,
                         "spot_code": spot_code,
                         "index_name": INDEX_NAME_MAP[spot_code],
                         "contract": contract,
                         "role": contract_labels[contract],
-                        "spot_close": sp,
-                        "futures_close": ft,
-                        "basis": bs,
+                        "spot_close": spot_close,
+                        "futures_close": futures_close,
+                        "basis": basis,
                     }
                 )
 
-        # 构造该指数近 5 个交易日 15:00 收盘期差对比
-        spot_daily = spot_1500_map.get(spot_code, {})
-        common_dates_set: set[dt.date] = set()
-        for contract in contracts:
-            common_dates_set.update(spot_daily.keys() & futures_1500_map.get(contract, {}).keys())
-        sorted_all_dates = sorted(common_dates_set)
-        compare_dates = sorted_all_dates[-DAILY_COMPARE_DAYS:]
-        prev_day_before_window = (
-            sorted_all_dates[-DAILY_COMPARE_DAYS - 1]
-            if len(sorted_all_dates) > DAILY_COMPARE_DAYS
-            else None
-        )
+            if points:
+                last = points[-1]
+                latest_spot = last[1]
+                latest_time = last[0]
+                basis_values = [point[3] for point in points]
+                series_map[contract] = {
+                    "role": contract_labels[contract],
+                    "latest_time": last[0],
+                    "latest_spot": last[1],
+                    "latest_futures": last[2],
+                    "latest_basis": last[3],
+                    "stats": {
+                        "max": round(max(basis_values), 2),
+                        "min": round(min(basis_values), 2),
+                        "mean": round(sum(basis_values) / len(basis_values), 2),
+                        "count": len(points),
+                    },
+                    "points": points,
+                }
 
         daily_contracts_payload: dict[str, list[dict[str, Any]]] = {}
         for contract in contracts:
-            fut_daily = futures_1500_map.get(contract, {})
-            prev_basis: float | None = None
-            if (
-                prev_day_before_window is not None
-                and prev_day_before_window in spot_daily
-                and prev_day_before_window in fut_daily
-            ):
-                prev_basis = round(fut_daily[prev_day_before_window] - spot_daily[prev_day_before_window], 2)
-
-            rows_1500: list[dict[str, Any]] = []
-            for d in compare_dates:
-                if d not in spot_daily or d not in fut_daily:
+            futures_daily = futures_daily_map.get(contract, {})
+            rows: list[dict[str, Any]] = []
+            previous_basis: float | None = None
+            prior_dates = [
+                trade_date
+                for trade_date in shared_dates
+                if trade_date in spot_daily and trade_date in futures_daily
+            ]
+            if len(prior_dates) > DAILY_COMPARE_DAYS:
+                prior_date = prior_dates[-DAILY_COMPARE_DAYS - 1]
+                previous_basis = round(futures_daily[prior_date] - spot_daily[prior_date], 2)
+            for trade_date in compare_dates:
+                if trade_date not in spot_daily or trade_date not in futures_daily:
                     continue
-                sp = spot_daily[d]
-                ft = fut_daily[d]
-                bs = round(ft - sp, 2)
-                chg = round(bs - prev_basis, 2) if prev_basis is not None else None
-                prev_basis = bs
-                d_str = d.isoformat()
-                rows_1500.append(
-                    {
-                        "date": d_str,
-                        "spot": sp,
-                        "futures": ft,
-                        "basis": bs,
-                        "change": chg,
-                    }
-                )
+                spot_close = spot_daily[trade_date]
+                futures_close = futures_daily[trade_date]
+                basis = round(futures_close - spot_close, 2)
+                change = round(basis - previous_basis, 2) if previous_basis is not None else None
+                previous_basis = basis
+                item = {
+                    "date": trade_date.isoformat(),
+                    "spot": spot_close,
+                    "futures": futures_close,
+                    "basis": basis,
+                    "change": change,
+                }
+                rows.append(item)
                 daily_csv_rows.append(
                     {
-                        "date": d_str,
+                        "date": trade_date.isoformat(),
                         "time": "15:00",
                         "spot_code": spot_code,
                         "index_name": INDEX_NAME_MAP[spot_code],
                         "contract": contract,
                         "role": contract_labels[contract],
-                        "spot_close": sp,
-                        "futures_close": ft,
-                        "basis": bs,
-                        "basis_change": chg,
+                        "spot_close": spot_close,
+                        "futures_close": futures_close,
+                        "basis": basis,
+                        "basis_change": change,
                     }
                 )
-            daily_contracts_payload[contract] = rows_1500
+            daily_contracts_payload[contract] = rows
+            total_points += len(series_map.get(contract, {}).get("points", []))
 
         daily_1500 = {
-            "dates": [d.isoformat() for d in compare_dates],
-            "spot": {d.isoformat(): spot_daily[d] for d in compare_dates if d in spot_daily},
+            "dates": [trade_date.isoformat() for trade_date in compare_dates if trade_date in group_dates],
+            "spot": {
+                trade_date.isoformat(): spot_daily[trade_date]
+                for trade_date in compare_dates
+                if trade_date in spot_daily
+            },
             "contracts": daily_contracts_payload,
         }
-
+        live_spot_price = pd.to_numeric(spot_snapshot.get("last_price"), errors="coerce")
         groups_payload.append(
             {
                 "spot_code": spot_code,
@@ -619,6 +569,8 @@ def build_payload(
                 "contracts": contracts,
                 "contract_labels": contract_labels,
                 "latest_spot": latest_spot,
+                "latest_spot_snapshot": round(float(live_spot_price), 2) if pd.notna(live_spot_price) else None,
+                "latest_spot_snapshot_time": snapshot_timestamp,
                 "latest_time": latest_time,
                 "series": series_map,
                 "daily_1500": daily_1500,
@@ -626,26 +578,21 @@ def build_payload(
         )
 
     if total_points == 0:
-        raise RuntimeError("现货与期货时间序列对齐后数据点为 0，终止写入。")
+        raise RuntimeError("现货与期货日线对齐后数据点为 0，终止写入。")
 
     payload: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "is_sample": False,
+        "data_granularity": "daily",
         "updated_at": now_cn.strftime("%Y-%m-%d %H:%M:%S"),
         "timezone": "Asia/Shanghai",
         "input_month": input_month,
-        "trading_dates": [d.isoformat() for d in last_two_dates],
+        "trading_dates": [trade_date.isoformat() for trade_date in trading_dates],
         "daily_compare_days": DAILY_COMPARE_DAYS,
-        "default_params": {
-            "rolling_window": 3,
-            "resample_minutes": 5,
-        },
+        "default_params": {"rolling_window": 1, "resample_minutes": 1},
         "groups": groups_payload,
     }
-    csv_df = pd.DataFrame(csv_rows)
-    daily_csv_df = pd.DataFrame(daily_csv_rows)
-    return payload, csv_df, daily_csv_df
-
+    return payload, pd.DataFrame(csv_rows), pd.DataFrame(daily_csv_rows)
 
 def _pad_cjk(text: str, width: int) -> str:
     """按东亚宽字符对齐文本，确保纯文本表格列整齐。"""
@@ -950,8 +897,6 @@ def main() -> int:
         try:
             import fetch_market_review as fmr
 
-            if _EM_PUSH2_BLOCKED:
-                fmr._EM_PUSH2_BLOCKED = True
             market_review = fmr.fetch_market_review(
                 now_cn=now_cn,
                 min_delay=args.min_delay,

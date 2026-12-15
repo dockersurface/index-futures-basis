@@ -74,10 +74,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Fetch basis & post-close market review via akshare
+      - name: Fetch futures basis via Fuyao MCP & market review via akshare
         env:
           MANUAL_MONTH: ${{ inputs.month || '' }}
           INPUT_REVIEW_MODE: ${{ inputs.review_mode || 'auto' }}
+          FUYAO_API_KEY: ${{ secrets.FUYAO_API_KEY }}
         run: |
           REVIEW_MODE="${INPUT_REVIEW_MODE:-auto}"
           if [ -n "$MANUAL_MONTH" ]; then

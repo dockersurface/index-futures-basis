@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>股指期差监控 · IH / IF / IC / IM</title>
-  <meta name="description" content="A 股四大股指期货（上证50 IH、沪深300 IF、中证500 IC、中证1000 IM）分钟级期差走势与近 5 个交易日 15:00 收盘对比。" />
+  <meta name="description" content="A 股四大股指期货（上证50 IH、沪深300 IF、中证500 IC、中证1000 IM）日线期差走势与近 5 个交易日收盘对比。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -23,7 +23,7 @@
       </div>
 
       <nav class="main-tabs" id="main-tabs" aria-label="主视图切换">
-        <button type="button" data-tab="intraday" class="active">盘中走势</button>
+        <button type="button" data-tab="intraday" class="active">期差日线</button>
         <button type="button" data-tab="daily">5日 15:00 对比</button>
       </nav>
 
@@ -37,7 +37,7 @@
 
     <div id="error-banner" class="error-banner hidden" role="alert"></div>
 
-    <!-- 视图一：盘中走势 -->
+    <!-- 视图一：期差日线 -->
     <section id="view-intraday" class="view-section">
       <!-- 指数切换条 + 模式切换 -->
       <div class="index-bar-wrap">
@@ -55,25 +55,22 @@
           <label class="field">
             <span>范围</span>
             <select id="sel-scope">
-              <option value="all" selected>最近两日</option>
+              <option value="all" selected>最近10个交易日</option>
               <option value="latest">仅最新日</option>
             </select>
           </label>
           <label class="field">
             <span>平滑</span>
             <select id="sel-rolling">
-              <option value="1">原始</option>
-              <option value="3" selected>3 分钟</option>
-              <option value="5">5 分钟</option>
-              <option value="10">10 分钟</option>
+              <option value="1" selected>1 日</option>
+              <option value="3">3 日</option>
+              <option value="5">5 日</option>
             </select>
           </label>
           <label class="field">
             <span>抽样</span>
             <select id="sel-resample">
-              <option value="1">1 分钟</option>
-              <option value="5" selected>5 分钟</option>
-              <option value="15">15 分钟</option>
+              <option value="1" selected>日线</option>
             </select>
           </label>
           <label class="check-field">

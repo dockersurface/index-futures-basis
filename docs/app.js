@@ -7,8 +7,8 @@
     activeSpot: "000300", // 默认聚焦沪深300（若不存在取第一个）
     quadMode: false, // false = 单指数聚焦, true = 四图同屏
     dailyMode: "table", // 'table' | 'bar' | 'line'
-    rolling: 3,
-    resample: 5,
+    rolling: 1,
+    resample: 1,
     scope: "all", // 'all' | 'latest'
     showZero: true,
     theme: "light",
@@ -95,7 +95,7 @@
 
     timeEl.textContent = p.updated_at ? `更新 ${p.updated_at.slice(5, 16)}` : "";
     sampleEl.classList.toggle("hidden", !p.is_sample);
-    footerDates.textContent = `两日盘中 ${(p.trading_dates || []).join(" / ")} · 基准月 ${p.input_month || "-"}`;
+    footerDates.textContent = `最近 ${(p.trading_dates || []).length} 个交易日日线 ${(p.trading_dates || []).join(" / ")} · 基准月 ${p.input_month || "-"}`;
   }
 
   function renderIndexTabs() {
@@ -111,7 +111,7 @@
           <button type="button" role="tab" aria-selected="${active}" data-spot="${g.spot_code}" class="index-tab ${active ? "active" : ""}">
             <span class="index-tab-left">
               <span class="index-tab-name">${g.name} <span class="mono muted">${g.prefix}</span></span>
-              <span class="index-tab-spot mono">${g.latest_spot != null ? Number(g.latest_spot).toFixed(2) : "—"}</span>
+            <span class="index-tab-spot mono" title="日线收盘 / Fuyao 最新快照">${g.latest_spot != null ? Number(g.latest_spot).toFixed(2) : "—"} / ${g.latest_spot_snapshot != null ? Number(g.latest_spot_snapshot).toFixed(2) : "—"}</span>
             </span>
             <span class="index-tab-basis mono ${valCls(basis)}">${fmtSigned(basis)}</span>
           </button>

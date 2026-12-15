@@ -5,3 +5,4 @@ venv/
 .DS_Store
 *.tmp
 .streamlit/secrets.toml
+mcp.json

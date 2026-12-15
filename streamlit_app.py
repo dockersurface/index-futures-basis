@@ -1,7 +1,7 @@
 """股指期货期差监控 - Streamlit 版本
 
-默认直接读取 GitHub Actions 定时更新的 docs/data/basis.json（秒开，无需等待 akshare）；
-也可在左侧边栏切换为“实时抓取（akshare）”模式即时拉取最新行情。
+默认直接读取 GitHub Actions 定时更新的 docs/data/basis.json（秒开）；
+也可在左侧边栏切换为实时抓取，通过 Fuyao MCP 获取期货日线与现货指数行情。
 """
 
 from __future__ import annotations
@@ -153,18 +153,18 @@ def main() -> None:
 
     with st.sidebar:
         st.header("数据源与参数")
-        mode = st.radio("数据模式", ["读取定时缓存（推荐）", "实时抓取（akshare）"], index=0)
+        mode = st.radio("数据模式", ["读取定时缓存（推荐）", "实时抓取（Fuyao MCP）"], index=0)
         month_override = ""
-        if mode == "实时抓取（akshare）":
+        if mode == "实时抓取（Fuyao MCP）":
             month_override = st.text_input("可选基准年月（如 2612，留空自动）", value="")
 
-        rolling_window = st.select_slider("滚动平滑窗口（分钟）", options=[1, 3, 5, 10], value=3)
-        resample_minutes = st.select_slider("抽样频率（分钟）", options=[1, 5, 15], value=5)
-        date_scope = st.radio("日期范围", ["最近两个交易日", "仅最新交易日"], index=0)
+        rolling_window = st.select_slider("滚动平滑窗口（日）", options=[1, 3, 5], value=1)
+        resample_minutes = 1
+        date_scope = st.radio("日期范围", ["最近10个交易日", "仅最新交易日"], index=0)
         show_zero_line = st.checkbox("显示 0 轴（升贴水分界）", value=True)
 
-    if mode == "实时抓取（akshare）":
-        with st.spinner("正在调用 akshare 获取最新期货与现货分钟行情..."):
+    if mode == "实时抓取（Fuyao MCP）":
+        with st.spinner("正在调用 Fuyao MCP 获取期货与现货指数行情..."):
             payload = fetch_live_payload(month_override)
     else:
         if not DATA_PATH.exists():
@@ -198,6 +198,11 @@ def main() -> None:
             value=f"{grp.get('latest_spot', '-')}",
             delta=f"{near_c} 期差 {basis_str}",
             delta_color="normal",
+            help=(
+                f"最新日线收盘价与 Fuyao 快照价 {grp['latest_spot_snapshot']:.2f} 对照"
+                if isinstance(grp.get("latest_spot_snapshot"), (int, float))
+                else "显示 Fuyao 指数历史日线收盘价"
+            ),
         )
 
     st.divider()
