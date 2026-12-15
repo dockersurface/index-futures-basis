@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-15 15:14:27",
+  "updated_at": "2026-12-15 17:36:14",
   "input_month": 2612,
   "near_contracts": {
     "IH": "IH2612",
@@ -30,7 +30,7 @@
     {
       "date": "2026-12-14",
       "IH": -7.87,
-      "IF": -8.46,
+      "IF": -8.45,
       "IC": -9.5,
       "IM": -6.14
     },
@@ -39,25 +39,25 @@
       "IH": -6.54,
       "IF": -8.35,
       "IC": 0.92,
-      "IM": 7.09
+      "IM": 6.69
     },
     {
       "date": "2026-12-10",
       "IH": -8.24,
       "IF": -10.35,
       "IC": -20.45,
-      "IM": -16.1
+      "IM": -17.1
     },
     {
       "date": "2026-12-09",
       "IH": -14.09,
       "IF": -21.05,
       "IC": -19.16,
-      "IM": -19.72
+      "IM": -11.32
     }
   ],
   "market_review": {
-    "captured_at": "2026-12-15 15:14:27",
+    "captured_at": "2026-12-15 17:36:14",
     "trade_date": "2026-12-15",
     "core_indices": [
       {
@@ -163,19 +163,19 @@
       "down": 3261,
       "flat": 172,
       "up_ratio": 38.45,
-      "ths_limit_up": 42,
-      "ths_limit_down": 41,
+      "ths_limit_up": 41,
+      "ths_limit_down": 42,
       "breadth_source": "10jqka",
-      "zt_non_st": 41,
-      "max_consecutive": 5,
+      "zt_non_st": 40,
+      "max_consecutive": 3,
       "dt_non_st": 31,
-      "zb_count": 27,
+      "zb_count": 28,
       "prev_zt_perf": -0.08,
-      "seal_rate": 60.29
+      "seal_rate": 58.82
     },
     "hk_snapshot": {
-      "hsi_pct": -1.02,
-      "hstech_pct": -1.29,
+      "hsi_pct": -0.92,
+      "hstech_pct": -1.0,
       "southbound_net_inflow": 79.01,
       "southbound_unit": "亿港元"
     }
