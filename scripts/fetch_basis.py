@@ -737,9 +737,10 @@ def build_compact_outputs(
             f"涨停(非ST): {fmt_int(sent.get('zt_non_st'))} | 跌停(非ST): {fmt_int(sent.get('dt_non_st'))} | "
             f"炸板数: {fmt_int(sent.get('zb_count'))} | 封板率: {seal_str}"
         )
-        lines.append(
-            f"最高连板: {max_lb_str} | 昨日涨停今日表现: {fmt_pct(sent.get('prev_zt_perf'))}"
-        )
+        sentiment_line = f"最高连板: {max_lb_str}"
+        if "prev_zt_perf" in sent:
+            sentiment_line += f" | 昨日涨停今日表现: {fmt_pct(sent.get('prev_zt_perf'))}"
+        lines.append(sentiment_line)
 
     # 4. 近 5 日 15:00 收盘期差
     lines.append("")

@@ -101,4 +101,6 @@ streamlit run streamlit_app.py
 ```
 
 如需部署到 [Streamlit Community Cloud](https://share.streamlit.io/)，新建应用时选择本仓库、主文件填 `streamlit_app.py` 即可（依赖文件可指定 `requirements-streamlit.txt`）。
-在 Streamlit Cloud 的应用设置中也需要配置 `FUYAO_API_KEY` Secret 才能启用实时抓取。收盘复盘脚本 `scripts/fetch_market_review.py` 仍使用 AKShare 获取市场广度等非指数行情数据。
+在 Streamlit Cloud 的应用设置中也需要配置 `FUYAO_API_KEY` Secret 才能启用实时抓取。期差与复盘中的指数 K 线由 Fuyao 指数历史日线获取。市场涨跌分布、全市场成交额和预测继续走原同花顺接口，沪深成交额拆分沿用新浪指数快照，涨停、跌停和炸板股池直接请求原东方财富 HTTP 接口。盘中实时涨跌家数与成交额预测也使用同花顺轻量接口。
+
+收盘复盘暂不生成港股指数、南向资金以及“昨日涨停今日表现”字段。
