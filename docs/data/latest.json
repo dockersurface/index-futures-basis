@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-21 15:43:21",
+  "updated_at": "2026-12-21 16:44:44",
   "input_month": 2701,
   "near_contracts": {
     "IH": "IH2701",
@@ -57,7 +57,7 @@
     }
   ],
   "market_review": {
-    "captured_at": "2026-12-21 15:43:21",
+    "captured_at": "2026-12-21 16:44:44",
     "trade_date": "2026-12-21",
     "core_indices": [
       {
@@ -163,7 +163,7 @@
       "down": 776,
       "flat": 85,
       "up_ratio": 84.56,
-      "update_time": "2026-12-21 15:44:16",
+      "update_time": "2026-12-21 16:45:46",
       "breadth_source": "10jqka",
       "ths_limit_up": 92,
       "ths_limit_down": 19,
