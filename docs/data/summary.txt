@@ -1,4 +1,4 @@
-updated_at: 2026-12-22 15:50:38 (Asia/Shanghai)
+updated_at: 2026-12-22 16:43:27 (Asia/Shanghai)
 near_contracts: IH=IH2701 IF=IF2701 IC=IC2701 IM=IM2701
 
 [核心指数 K线与均线（15:00收盘）]
