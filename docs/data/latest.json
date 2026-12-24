@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-24 20:08:08",
+  "updated_at": "2026-12-24 22:34:15",
   "input_month": 2701,
   "near_contracts": {
     "IH": "IH2701",
@@ -57,7 +57,7 @@
     }
   ],
   "market_review": {
-    "captured_at": "2026-12-24 20:08:08",
+    "captured_at": "2026-12-24 22:34:15",
     "trade_date": "2026-12-24",
     "core_indices": [
       {
